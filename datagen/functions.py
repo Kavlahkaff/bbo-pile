@@ -6,7 +6,8 @@ rosen, sector, powers, ellipsoid   exact functions, randomly rotated and shifted
   sector     attractive sector: (sum (s_j z_j)^2)^0.9, s_j = a in [10, 100] where z_j > 0, else 1
   powers     different powers: sqrt(|z0|^2 + |z1|^p), p in [4, 8], scale in [5, 10]
   ellipsoid  z0^2 + 100 z1^2; held out: test functions only, never in train / val
-Regret is normalised by (lo, hi): the grid range (gp), 0 and the median of f over the domain (others)."""
+  fourier    smooth 8-wave 2D cosine mixture (non-GP multimodal, GP wins); held out: test only
+Regret is normalised by (lo, hi): the grid range (gp, fourier), 0 and the median of f over the domain (others)."""
 import hashlib
 import math
 
@@ -14,8 +15,9 @@ import numpy as np
 
 KINDS = ["rbf", "m12", "m32", "m52"]
 NU = {"m12": 0.5, "m32": 1.5, "m52": 2.5}
-FAMILIES = ["gp", "rosen", "sector", "powers", "ellipsoid"]
-HELD_OUT = {"ellipsoid"}
+FAMILIES_V3 = ["gp", "rosen", "sector", "powers", "ellipsoid"]
+FAMILIES = FAMILIES_V3 + ["fourier"]
+HELD_OUT = {"ellipsoid", "fourier"}
 LS_RANGE, OS_RANGE, GRID = (0.05, 0.5), (0.25, 4.0), 512
 EPS = 1e-8  # log10(regret + EPS)
 
@@ -68,6 +70,15 @@ def smooth_spec(family, i):
     return s
 
 
+def fourier_spec(i, k=8):
+    r = np.random.default_rng(seed_of("fourier", i))
+    freq = r.uniform(0.8, 2.2, (k, 2)) * r.choice([-1.0, 1.0], (k, 2))
+    phase = r.uniform(0.0, 2 * np.pi, k)
+    amp = r.uniform(0.5, 1.5, k) / np.linalg.norm(freq, axis=1)
+    return {"kind": "fourier", "freq": freq.tolist(), "phase": phase.tolist(), "amp": amp.tolist(),
+            "mean_freq": float(np.linalg.norm(freq, axis=1).mean())}
+
+
 # --------------------------------------------------------------------------------------------- function object
 class Function:
     def __init__(self, family, i):
@@ -77,6 +88,15 @@ class Function:
             g = sample_gp(self.spec["kind"], self.spec["ls"], self.spec["var"], self.spec["seed"])
             self.g = g.astype(np.float32).astype(float)
             self.lo, self.hi = float(self.g.min()), float(self.g.max())
+        elif family == "fourier":
+            self.spec = fourier_spec(i)
+            self._freq = np.asarray(self.spec["freq"], float)
+            self._phase = np.asarray(self.spec["phase"], float)
+            self._amp = np.asarray(self.spec["amp"], float)
+            ax = np.linspace(0.0, 1.0, 256)
+            gx, gy = np.meshgrid(ax, ax, indexing="ij")
+            vals = self(np.column_stack([gx.ravel(), gy.ravel()]))
+            self.lo, self.hi = float(vals.min()), float(vals.max())
         elif family in FAMILIES:
             self.spec = rosen_spec(i) if family == "rosen" else smooth_spec(family, i)
             self.lo = 0.0
@@ -89,11 +109,14 @@ class Function:
         """Subgroup used in the reports: kernel, Rosenbrock b, low / high half of the shape parameter."""
         s = self.spec
         return {"gp": lambda: s["kind"], "rosen": lambda: f"b{int(s['b'])}", "ellipsoid": lambda: "c100",
+                "fourier": lambda: "f-low" if s["mean_freq"] < 2.15 else "f-high",
                 "sector": lambda: "a-low" if s["a"] < 10 ** 1.5 else "a-high",
                 "powers": lambda: "p-low" if s["p"] < 6 else "p-high"}[self.family]()
 
     def __call__(self, X):
         X = np.atleast_2d(np.asarray(X, float))
+        if self.family == "fourier":
+            return (np.cos(2 * np.pi * (X @ self._freq.T) + self._phase) * self._amp).sum(1)
         if self.family != "gp":
             s = self.spec
             c, sn = np.cos(s["rot"]), np.sin(s["rot"])
@@ -117,4 +140,5 @@ class Function:
 
     def log_regret(self, y):
         """log10 of the best normalised regret so far (+ EPS), one value per trial."""
-        return np.log10(np.minimum.accumulate((np.asarray(y, float) - self.lo) / (self.hi - self.lo)) + EPS)
+        regret = np.maximum((np.minimum.accumulate(np.asarray(y, float)) - self.lo) / (self.hi - self.lo), 0.0)
+        return np.log10(regret + EPS)

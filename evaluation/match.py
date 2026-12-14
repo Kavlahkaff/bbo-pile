@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from datagen.functions import FAMILIES, HELD_OUT, Function, seed_of
+from datagen.functions import FAMILIES, FAMILIES_V3, HELD_OUT, Function, seed_of
 from datagen.generate import BASE, N_TEST
 from datagen.optimizers import OPTIMIZERS, Q, TRIALS, WINNER, gp_ucb, initial_design, nelder_mead, random_search
 
@@ -74,21 +74,26 @@ def key_of(fn, seed, rep, opt):
     return f"{fn.fid}|{seed}-rep{rep}|{OPTIMIZERS[opt]}"
 
 
-def teacher_run(opt, fn, seed, rep):
-    return {"GP": gp_ucb, "NM": nelder_mead, "RS": random_search}[opt](key_of(fn, seed, rep, opt), fn, initial_design(fn.i, seed))
+def teacher_run(opt, fn, seed, rep, nm_dedup=False):
+    key = key_of(fn, seed, rep, opt)
+    X0 = initial_design(fn.i, seed)
+    if opt == "NM":
+        return nelder_mead(key, fn, X0, dedup=nm_dedup)
+    return {"GP": gp_ucb, "RS": random_search}[opt](key, fn, X0)
 
 
-def nm_next(fn, seed, rep, X, n, draw):
+def nm_next(fn, seed, rep, X, n, draw, dedup=False):
     """One draw of NM's point n given its own points X[:n] (run `rep`). Simplex edge j of a (re)start at m points is shown
-    by point m + 1 + j, so its direction is fixed if that point is in the history."""
+    by point m + offset + j (offset = 1 without dedup, 0 with dedup), so its direction is fixed if that point is in the history."""
     old = np.random.default_rng(seed_of("nm", key_of(fn, seed, rep, "NM").rsplit("|", 1)[0]))
     new = np.random.default_rng(seed_of("nm-next", fn.fid, seed, rep, n, draw))
+    offset = 0 if dedup else 1
 
     def signs(m):
         a, b = old.choice([-1.0, 1.0], 2), new.choice([-1.0, 1.0], 2)
-        return np.where(m + 1 + np.arange(2) < n, a, b)
+        return np.where(m + offset + np.arange(2) < n, a, b)
 
-    Z = nelder_mead("", fn, initial_design(fn.i, seed), signs=signs)
+    Z = nelder_mead("", fn, initial_design(fn.i, seed), signs=signs, dedup=dedup)
     assert (grid(Z[:n]) == grid(X[:n])), "the replay left the history"
     return Z[n]
 
@@ -98,10 +103,11 @@ def histories():
 
 
 def teacher_function(job):
-    fam, i, seed, M = job
+    fam, i, seed, M = job[:4]
+    nm_dedup = job[4] if len(job) > 4 else False
     fn = Function(fam, i)
     n0 = len(initial_design(i, seed))
-    X = {o: [teacher_run(o, fn, seed, m) for m in range(M)] for o in OPTIMIZERS}
+    X = {o: [teacher_run(o, fn, seed, m, nm_dedup=nm_dedup) for m in range(M)] for o in OPTIMIZERS}
     nxt = {}
     for h, k in histories():
         n = n0 + k - 1
@@ -110,7 +116,7 @@ def teacher_function(job):
         r = np.random.default_rng(seed_of("rs-next", fn.fid, seed, h, k)).uniform(size=(M, 2))
         d = {"GP": grid(g), "RS": grid(r)}
         if h != "GP":
-            d["NM"] = grid([nm_next(fn, seed, 0, H, n, m) for m in range(M)])
+            d["NM"] = grid([nm_next(fn, seed, 0, H, n, m, dedup=nm_dedup) for m in range(M)])
         nxt[f"{h}|{k}"] = d
     y = {o: [fn(x).tolist() for x in X[o]] for o in X}
     score = {o: float(np.mean([fn.log_regret(v) for v in y[o]])) for o in y}
@@ -124,7 +130,8 @@ def cmd_teachers(a):
     if out.exists():
         done = {d["fid"]: d["M"] for d in lines(out)}
         assert set(done.values()) <= {a.reps}, "existing file has another number of runs; use a new --output"
-    jobs = [(fam, BASE + j, 0, a.reps) for j in range(a.functions) for fam in FAMILIES if f"{fam}-{BASE + j}" not in done]
+    jobs = [(fam, BASE + j, 0, a.reps, a.nm_dedup) for j in range(a.functions) for fam in a.families
+            if f"{fam}-{BASE + j}" not in done]
     print(f"{len(jobs)} functions to run, {len(done)} done", flush=True)
     t0 = time.time()
     with open_resumed(out) as fh, get_context("spawn").Pool(a.workers) as pool:
@@ -446,6 +453,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("teachers")
     p.add_argument("--functions", type=int, default=100, help="test functions per family")
+    p.add_argument("--families", nargs="+", default=list(FAMILIES_V3), choices=FAMILIES, help="families to evaluate")
+    p.add_argument("--nm_dedup", action="store_true", help="match deduplicated Nelder-Mead (v4)")
     p.add_argument("--reps", type=int, default=16, help="runs / draws per arm (even)")
     p.add_argument("--workers", type=int, default=os.cpu_count())
     p.add_argument("--output", required=True)

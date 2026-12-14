@@ -41,6 +41,8 @@ def parse_args():
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--vocab_size", type=int, required=True)
     ap.add_argument("--max_seq_length", type=int, default=None, help="default: from the base config")
+    ap.add_argument("--pad_token_id", type=int, default=None, help="mask this token id in training/val targets")
+    ap.add_argument("--mask_until_token", type=str, default=None, help="mask targets up to and including this token (e.g. INIT)")
     ap.add_argument("--warmup", type=float, default=0.1, help="share of steps used for LR warm-up")
     ap.add_argument("--min_tokens_per_param", type=float, default=2.0, help="skip budgets below this ratio")
     ap.add_argument("--initial_checkpoint_dir", default=None, help="for fine-tuning runs (e.g. R -> O)")
@@ -99,6 +101,10 @@ def generate_configs(args):
                         new_config['data']['init_args']['seed'] = 42 + seed      # data order
                         new_config['data']['init_args']['data_path'] = str(
                             base_path / 'tokenized_dataset' / args.version / args.dataset)
+                        if args.pad_token_id is not None:
+                            new_config['data']['init_args']['pad_token_id'] = args.pad_token_id
+                        if args.mask_until_token is not None:
+                            new_config['data']['init_args']['mask_until_token'] = args.mask_until_token
                         new_config['tokenizer_dir'] = str(base_path / 'tokenizer' / tok_version)
                         new_config['out_dir'] = str(base_path / 'checkpoints' / args.version / run_name)
                         if args.initial_checkpoint_dir:

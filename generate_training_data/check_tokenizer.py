@@ -69,9 +69,27 @@ def main():
     report["symbols_not_single_token"] = bad_sym
     ok &= not bad_num and not bad_sym
 
+    # verify prefix boundary concatenation (no token merging across | or INIT into k0,k1)
+    boundary_fail = []
+    for sep in (["|", "INIT"] if "INIT" in symbols else ["|"]):
+        base = f"{HEADER},algorithm:BEST,history:12,34*0{sep}"
+        base_ids = tok.encode(base, bos=False).tolist()
+        for k0, k1 in [(0, 0), (5, 999), (420, 77)]:
+            want = base_ids + [i for i in tok.encode(str(k0), bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"] \
+                + [i for i in tok.encode(",", bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"] \
+                + [i for i in tok.encode(str(k1), bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"]
+            got = tok.encode(f"{base}{k0},{k1}", bos=False).tolist()
+            if got != want:
+                boundary_fail.append(f"{sep}{k0},{k1}")
+    report["prefix_boundary_failures"] = boundary_fail
+    ok &= not boundary_fail
+
+    eos_id = tok.processor.eos_id()
+
     rnd = random.Random(0)
     headers = set()
     for d in args.exports:
+        eos_found = 0
         lines = open(Path(d) / "train.txt", encoding="utf-8").read().splitlines()
         if not lines:
             report[str(d)] = {"lines": 0}
@@ -83,7 +101,10 @@ def main():
                 rt_fail += 1
         lens = {"full": [], "shorter": []}
         for line in sample:
-            n = len(tok.encode(line, bos=False))
+            ids = tok.encode(line, bos=False)
+            n = len(ids)
+            if eos_id >= 0 and int((ids == eos_id).any()):
+                eos_found += 1
             lens["full" if n_trials(line) >= 50 else "shorter"].append(n)
             if line.startswith(HEADER):
                 head = line.split(",algorithm:")[0]
@@ -92,9 +113,9 @@ def main():
         stats = {k: {"n": len(v), "mean": float(np.mean(v)), "p95": float(np.percentile(v, 95)), "max": int(max(v))}
                  for k, v in lens.items() if v}
         total = float(np.mean(all_lens)) * len(lines)
-        report[str(d)] = {"lines": len(lines), "roundtrip_failures": rt_fail, "tokens_per_line": stats,
-                          "train_tokens_est": int(total)}
-        ok &= rt_fail == 0 and max(all_lens) <= args.max_seq_length
+        report[str(d)] = {"lines": len(lines), "roundtrip_failures": rt_fail, "eos_in_lines": eos_found,
+                          "tokens_per_line": stats, "train_tokens_est": int(total)}
+        ok &= rt_fail == 0 and eos_found == 0 and max(all_lens) <= args.max_seq_length
     report["distinct_header_tokenizations"] = len(headers)
     ok &= len(headers) == 1
     report["ok"] = bool(ok)

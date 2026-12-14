@@ -10,4 +10,4 @@
 # Report -> $REPORTS/$RUN.txt
 source slurm/common.sh cpu
 mkdir -p "$REPORTS"
-python -m evaluation.analyze --corpus "$CORPUS" --rollouts "$ROLLOUTS/${RUN}_[0-9]*.jsonl" --output "$REPORTS/$RUN.txt"
+python -m evaluation.analyze --corpus "$CORPUS" --split "$SPLIT" --rollouts "$ROLLOUTS/${RUN}_[0-9]*.jsonl" --output "$REPORTS/$RUN.txt"

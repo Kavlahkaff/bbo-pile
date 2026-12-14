@@ -10,7 +10,7 @@
 # Barnard. Export -> tokenizer + checks -> litdata chunks, all under $WORK.
 source slurm/common.sh cpu
 EXP=$WORK/export/$NAME
-python generate_training_data/compile_traces.py --corpus "$CORPUS" --output_path "$EXP" "${MARKER_ARG[@]}" --workers "$SLURM_CPUS_PER_TASK"
+python generate_training_data/compile_traces.py --corpus "$CORPUS" --output_path "$EXP" "${COMPILE_ARGS[@]}" --workers "$SLURM_CPUS_PER_TASK"
 if [[ ! -f $TOK/tokenizer.model ]]; then
   # vocabulary = symbols + characters
   head -n 50000 "$EXP/train.txt" > "$WORK/tok_sample_$NAME.txt"
@@ -19,11 +19,11 @@ if [[ ! -f $TOK/tokenizer.model ]]; then
     --extra_symbols "$SYMBOLS"
 fi
 python generate_training_data/check_tokenizer.py --tokenizer_dir "$TOK" \
-  --symbols "$SYMBOLS" --exports "$EXP"
+  --symbols "$SYMBOLS" --exports "$EXP" --max_seq_length "$MAX_SEQ_LENGTH"
 SCRATCH=$WORK/tmp/$SLURM_JOB_ID                     # node-local /tmp is too small
 mkdir -p "$SCRATCH"/{tmp,chunks,data}
 trap 'rm -rf "$SCRATCH"' EXIT
 export TMPDIR=$SCRATCH/tmp DATA_OPTIMIZER_CACHE_FOLDER=$SCRATCH/chunks DATA_OPTIMIZER_DATA_CACHE_FOLDER=$SCRATCH/data
 python generate_training_data/preprocess_data.py --input_path "$EXP" --output_path "$DATA" --tokenizer_dir "$TOK" \
-  --block_size 1025 --num_workers 4
+  "${PREPROCESS_ARGS[@]}" --num_workers 4
 for s in train valid; do [[ -f $DATA/$s/index.json ]] || { echo "[FATAL] no $DATA/$s/index.json" >&2; exit 1; }; done

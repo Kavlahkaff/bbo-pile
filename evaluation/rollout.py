@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from datagen.functions import FAMILIES, Function, seed_of
-from datagen.generate import BASE, N_TEST, SEEDS
+from datagen.functions import FAMILIES, FAMILIES_V3, HELD_OUT, Function, seed_of
+from datagen.generate import BASE, N_TEST, N_VAL, SEEDS
 from datagen.optimizers import TRIALS, initial_design
 from evaluation.prompt import make_history
 from open_optformer.history import MARKER
@@ -29,15 +29,21 @@ def load_model(checkpoint_dir, device):
 
 
 class Student:
-    def __init__(self, checkpoint_dir, marker=False, temperature=1.0):
+    def __init__(self, checkpoint_dir, marker=False, temperature=1.0, temp_first=None, temp_switch=0):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model, self.tok = load_model(checkpoint_dir, self.device)
         self.numbers = torch.tensor([self.tok.token_to_id(str(i)) for i in range(1000)], device=self.device)
         self.comma = self.tok.token_to_id(",")
         self.marker, self.temperature = marker, temperature
+        self.temp_first = temperature if temp_first is None else temp_first
+        self.temp_switch = int(temp_switch)
         pieces = [self.tok.processor.id_to_piece(i) for i in self.tok.encode(MARKER, bos=False).tolist()]
         has = [x for x in pieces if x != "\u2581"] == [MARKER]          # sentencepiece may emit a word boundary first
         assert has == marker, f"marker is {marker}, but the checkpoint's tokenizer {'has' if has else 'lacks'} {MARKER}"
+
+    def temp_at(self, proposal_idx):
+        """Sampling temperature for proposal index `proposal_idx` (0 = first proposal after initial design)."""
+        return self.temp_first if (self.temp_switch > 0 and proposal_idx < self.temp_switch) else self.temperature
 
     def prompt(self, tag, k, y, n_init):
         """Token ids of the history; n_init is the size of the initial design."""
@@ -53,20 +59,25 @@ class Student:
         assert max(n) <= self.model.max_seq_length, "prompt longer than the model's context"
         return self.model(x.to(self.device))[torch.arange(len(ids)), torch.tensor(n) - 1][:, self.numbers].float().cpu()
 
-    def _sample(self, ids, gens):
+    def _sample(self, ids, gens, temps=None):
         """One number per sequence."""
         logits = self._logits(ids)
-        if self.temperature == 0:
-            return logits.argmax(-1).tolist()
-        p = torch.softmax(logits / self.temperature, -1)
-        return [int(torch.multinomial(p[j], 1, generator=gens[j])) for j in range(len(ids))]
+        out = []
+        for j in range(len(ids)):
+            t = self.temperature if temps is None else temps[j]
+            if t == 0:
+                out.append(int(logits[j].argmax(-1)))
+            else:
+                p = torch.softmax(logits[j] / t, -1)
+                out.append(int(torch.multinomial(p, 1, generator=gens[j])))
+        return out
 
-    def next_points(self, contexts, gens):
+    def next_points(self, contexts, gens, temps=None):
         """contexts: (tag, k, y, n_init). One sampled next point [k0, k1] per context."""
         ids = [self.prompt(*c) for c in contexts]
-        k0 = self._sample(ids, gens)
+        k0 = self._sample(ids, gens, temps)
         ids = [s + [int(self.numbers[a]), self.comma] for s, a in zip(ids, k0)]
-        return [list(p) for p in zip(k0, self._sample(ids, gens))]
+        return [list(p) for p in zip(k0, self._sample(ids, gens, temps))]
 
     def number_probs(self, ids, batch):
         """Probabilities (n x 1000) of the next number at the sampling temperature."""
@@ -84,11 +95,24 @@ class Student:
             live = [j for j in range(len(jobs)) if len(K[j]) < TRIALS]
             if not live:
                 break
-            pts = self.next_points([(jobs[j][2], K[j], Y[j], n0[j]) for j in live], [gens[j] for j in live])
+            temps = [self.temp_at(len(K[j]) - n0[j]) for j in live]
+            pts = self.next_points([(jobs[j][2], K[j], Y[j], n0[j]) for j in live], [gens[j] for j in live], temps)
             for j, p in zip(live, pts):
                 K[j].append(p)
                 Y[j].append(float(jobs[j][0](np.array([p]) / 999)[0]))
         return list(zip(K, Y))
+
+
+def split_functions(split, n_functions, families):
+    """(family, i) list for split ('test' or 'val')."""
+    if split == "test":
+        assert n_functions <= N_TEST
+        return [(fam, BASE + j) for j in range(n_functions) for fam in families]
+    if split == "val":
+        assert n_functions <= N_VAL
+        val_fams = [fam for fam in families if fam not in HELD_OUT]
+        return [(fam, BASE + N_TEST + j) for j in range(n_functions) for fam in val_fams]
+    raise ValueError(split)
 
 
 def main(argv=None):
@@ -96,16 +120,20 @@ def main(argv=None):
     ap.add_argument("--checkpoint_dir", required=True)
     ap.add_argument("--tags", nargs="+", default=["GP", "NM", "RS", "BEST"])
     ap.add_argument("--marker", action="store_true", help="model trained with the end of the initial design marked")
-    ap.add_argument("--functions", type=int, default=200, help="test functions per family")
-    ap.add_argument("--seeds", type=int, default=SEEDS["test"])
+    ap.add_argument("--split", choices=["test", "val"], default="test", help="function split to roll out on")
+    ap.add_argument("--families", nargs="+", default=list(FAMILIES_V3), choices=FAMILIES, help="families to evaluate")
+    ap.add_argument("--functions", type=int, default=200, help="functions per family")
+    ap.add_argument("--seeds", type=int, default=None, help="seeds per function (default: SEEDS[split])")
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--temp_first", type=float, default=None, help="temperature for the first --temp_switch proposals")
+    ap.add_argument("--temp_switch", type=int, default=0, help="number of initial proposals using --temp_first")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    assert a.functions <= N_TEST
+    seeds = SEEDS[a.split] if a.seeds is None else a.seeds
     s, n = map(int, a.shard.split("/"))
-    fns = [(fam, BASE + j) for j in range(a.functions) for fam in FAMILIES][s::n]
+    fns = split_functions(a.split, a.functions, a.families)[s::n]
     out = Path(a.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     done = set()
@@ -118,8 +146,9 @@ def main(argv=None):
                 pass
         if not open(out, "rb").read().endswith(b"\n"):
             open(out, "a").write("\n")                             # a line cut by a time limit
-    student, t0 = Student(a.checkpoint_dir, a.marker, a.temperature), time.time()
-    jobs = [(fam, i, sd, tag) for fam, i in fns for sd in range(a.seeds) for tag in a.tags
+    student = Student(a.checkpoint_dir, a.marker, a.temperature, a.temp_first, a.temp_switch)
+    t0 = time.time()
+    jobs = [(fam, i, sd, tag) for fam, i in fns for sd in range(seeds) for tag in a.tags
             if (f"{fam}-{i}", sd, tag) not in done]
     print(f"{len(jobs)} runs ({len(done)} done)", flush=True)
     cache = {}

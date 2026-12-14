@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from datagen.corpus import read
+from datagen.functions import FAMILIES, FAMILIES_V3
 from datagen.generate import SEEDS, n_functions
 from datagen.optimizers import OPTIMIZERS, WINNER
 
@@ -24,20 +25,25 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("corpus")
     ap.add_argument("--train", type=int, default=99_996)
+    ap.add_argument("--families", nargs="+", default=None, choices=FAMILIES,
+                    help="families to check (default: all families present in corpus, or v3 families)")
     a = ap.parse_args(argv)
     n, seen, rows = Counter(), set(), []
+    present_fams = set()
     for t in read(a.corpus):
         key = (t["fid"], t["seed"], t["opt"])
         if key in seen:
             sys.exit(f"duplicate run {key}")
         seen.add(key)
+        present_fams.add(t["family"])
         n[t["family"], t["split"], t["opt"]] += 1
         if t["split"] != "train":
             lr = np.array(t["lr"])
             rows.append({"family": t["family"], "group": t["group"], "i": t["i"], "seed": t["seed"], "opt": t["opt"],
                          "mean_lr": lr.mean(), "final": lr[-1], "lin": (10 ** lr).mean(), "auc_floor3": np.maximum(lr, -3).mean()})
+    families = a.families or [f for f in FAMILIES if f in present_fams] or list(FAMILIES_V3)
     ok = True
-    for fam in WINNER:
+    for fam in families:
         for split in ("test", "val", "train"):
             size = n_functions(fam, split, a.train)
             for opt in OPTIMIZERS:
@@ -46,7 +52,8 @@ def main(argv=None):
                     ok = False
     R = pd.DataFrame(rows)
     print(R.groupby(["family", "opt"])[["mean_lr", "final", "lin", "auc_floor3"]].mean().round(3))
-    for fam, w in WINNER.items():
+    for fam in families:
+        w = WINNER[fam]
         Q = R[R.family == fam]
         for b in OPTIMIZERS:
             if b != w:

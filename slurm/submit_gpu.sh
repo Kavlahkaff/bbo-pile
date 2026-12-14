@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ -f slurm/train.sbatch ]] || { echo "run from the repo root" >&2; exit 1; }
 source slurm/variants.sh
-unset TEMP TAGS
+unset TEMP TEMP_FIRST TEMP_SWITCH SPLIT TAGS
 mkdir -p logs
 checked=
 while read -r -a r; do
@@ -17,15 +17,16 @@ while read -r -a r; do
   for s in train valid; do [[ -f $DATA/$s/index.json ]] || { echo "no $DATA/$s/index.json, run prepare first" >&2; exit 1; }; done
   if [[ $checked != *" $NAME "* && ${LITDATA_POSIX_FAST:-1} != 0 ]]; then
     # litdata gives each of the 8 loader workers whole chunks and cuts all to the smallest; the share depends on the chunk sizes
-    python3 - "$DATA/train/index.json" <<'PY' || { echo "nothing more submitted: see the share of $NAME above. Tokenize again, or set LITDATA_POSIX_FAST=0" >&2; exit 1; }
+    python3 - "$DATA/train/index.json" "$BLOCK_SIZE" "$BSZ" <<'PY' || { echo "nothing more submitted: see the share of $NAME above. Tokenize again, or set LITDATA_POSIX_FAST=0" >&2; exit 1; }
 import json, sys
-sizes = [c["dim"] // 1025 for c in json.load(open(sys.argv[1]))["chunks"]]
+block_size, bsz = int(sys.argv[2]), int(sys.argv[3])
+sizes = [c["dim"] // block_size for c in json.load(open(sys.argv[1]))["chunks"]]
 total, w, prefix, load, n = sum(sizes), 0, 0, [0] * 8, [0] * 8
 for x in sizes:
     while w < 7 and n[w] and prefix + x / 2 > (w + 1) * total / 8:
         w += 1
     load[w] += x; n[w] += 1; prefix += x
-share = min(v for v in load if v) // 16 * 16 * sum(v > 0 for v in load) / total
+share = min(v for v in load if v) // bsz * bsz * sum(v > 0 for v in load) / total
 print(f"the loader will use {share:.1%} of the train data")
 sys.exit(share < 0.9)
 PY

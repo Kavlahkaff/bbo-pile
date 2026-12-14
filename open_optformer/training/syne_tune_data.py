@@ -30,7 +30,10 @@ class SyneTuneData(DataModule):
     batch_size: int = field(init=False, repr=False, default=1)
     seq_length: int = field(init=False, repr=False, default=2048)
 
-    loss_weights: Optional[list] =  None
+    loss_weights: Optional[list] = None
+    pad_token_id: Optional[int] = None
+    mask_until_token: Optional[str] = None
+    mask_until_id: Optional[int] = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -44,6 +47,14 @@ class SyneTuneData(DataModule):
         self.seq_length = max_seq_length + 1  # Increase by one because we need the next token as well
 
         self.loss_weights = torch.ones((tokenizer.vocab_size))
+        self.mask_until_id = None
+        if self.mask_until_token is not None:
+            ids = [i for i in tokenizer.encode(self.mask_until_token, bos=False).tolist()
+                   if getattr(tokenizer, "processor", None) is None
+                   or tokenizer.processor.id_to_piece(i) != "\u2581"]
+            if len(ids) != 1:
+                raise ValueError(f"mask_until_token {self.mask_until_token!r} must be a single token, got {ids}")
+            self.mask_until_id = int(ids[0])
         #self.loss_weights = torch.zeros((tokenizer.vocab_size))
         #for cls in range(1000):
         #    idx = tokenizer.encode(str(cls))

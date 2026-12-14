@@ -37,15 +37,17 @@ def test_mean_dist_excludes_own_run():
 
 
 @pytest.mark.parametrize("family", FAMILIES)
-def test_nm_next_keeps_the_history(family):
+@pytest.mark.parametrize("dedup", [False, True])
+def test_nm_next_keeps_the_history(family, dedup):
     fn = Function(family, 100_003)
-    X = teacher_run("NM", fn, 0, 0)
+    X = teacher_run("NM", fn, 0, 0, nm_dedup=dedup)
     n0 = len(initial_design(fn.i, 0))
     for n in range(n0, 50):                                      # asserts inside that the replay reproduces X[:n]
         for d in range(4):
-            nm_next(fn, 0, 0, X, n, d)
-    a = {tuple(grid(nm_next(fn, 0, 0, X, n0 + 1, d))) for d in range(20)}
-    assert tuple(grid(X[n0 + 1])) in a and len(a) <= 2           # first edge of the first simplex: one unknown sign
+            nm_next(fn, 0, 0, X, n, d, dedup=dedup)
+    edge_idx = n0 if dedup else n0 + 1
+    a = {tuple(grid(nm_next(fn, 0, 0, X, edge_idx, d, dedup=dedup))) for d in range(20)}
+    assert tuple(grid(X[edge_idx])) in a and len(a) <= 2         # first edge of the first simplex: one unknown sign
 
 
 def oracle(d, tag, opt):
@@ -82,7 +84,7 @@ def test_end_to_end_report(tmp_path):
             D.append(json.loads(l))
         except json.JSONDecodeError:
             pass
-    assert len({d["fid"] for d in D}) == len(D) == 2 * len(FAMILIES)
+    assert len({d["fid"] for d in D}) == len(D) == 2 * 5
     with open(tmp_path / "run_0.jsonl", "w") as fh:
         for d in D:
             for (tag, what), v in oracle(d, "BEST", "NM").items():

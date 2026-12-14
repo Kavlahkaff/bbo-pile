@@ -10,5 +10,5 @@
 #SBATCH --output=logs/%x-%A_%a.out
 # Barnard. Trajectory corpus -> $CORPUS. Resubmitting resumes.
 source slurm/common.sh cpu
-python -m datagen.generate --out "$CORPUS" --train "$TRAIN_FUNCS" --task "$SLURM_ARRAY_TASK_ID" \
-  --n_tasks "${N_TASKS:?submit with slurm/submit_cpu.sh}" --workers "$SLURM_CPUS_PER_TASK"
+python -m datagen.generate --out "$CORPUS" --train "$TRAIN_FUNCS" --families $FAMILIES "${NM_DEDUP_ARG[@]}" "${GP_WARPED_ARG[@]}" \
+  --task "$SLURM_ARRAY_TASK_ID" --n_tasks "${N_TASKS:?submit with slurm/submit_cpu.sh}" --workers "$SLURM_CPUS_PER_TASK"

@@ -9,4 +9,4 @@
 #SBATCH --output=logs/%x-%j.out
 # Barnard. Completeness and optimizer contrast of the corpus; the later jobs run only if this passes.
 source slurm/common.sh cpu
-python -m datagen.check_corpus "$CORPUS" --train "$TRAIN_FUNCS"
+python -m datagen.check_corpus "$CORPUS" --train "$TRAIN_FUNCS" --families $FAMILIES

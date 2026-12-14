@@ -232,7 +232,12 @@ if __name__ == "__main__":
         x_dequantized = dequantize(x_quantized, x_min, x_max, q, log_scale)
 
         if log_scale:
-            expected_error = np.exp(np.log(x_max + 1e-10) - np.log(x_min + 1e-10) / (2 * (q - 1)))
+            expected_error = (np.log(x_max + 1e-10) - np.log(x_min + 1e-10)) / (2 * (q - 1))
+            assert abs(np.log(x + 1e-10) - np.log(x_dequantized + 1e-10)) <= expected_error + 1e-9, (
+                f"x: {x}, x_min: {x_min}, x_max: {x_max}, log_scale: {log_scale}, "
+                f"x_quantized: {x_quantized}, x_dequantized: {x_dequantized}"
+            )
+            continue
         else:
             expected_error = (x_max - x_min) / (2 * (q - 1))
 

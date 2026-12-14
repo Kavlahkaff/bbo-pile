@@ -45,6 +45,24 @@ def test_export_equals_inference_prompt(marker):
     assert len(lines_of({**t, "opt": "GP"}, SimpleNamespace(marker=marker))) == 1
 
 
+def test_inference_matched_prefixes():
+    k, y = run(20)
+    t = {"fid": "rosen-100", "seed": 0, "split": "train", "opt": "NM", "family": "rosen", "k": k, "y": y, "n_init": 7}
+    args = SimpleNamespace(marker=True, include_init_prefix=True, n_prefixes=2, seed=0)
+    L = lines_of(t, args)
+    # 2 tags (NM, BEST) x (1 full + 1 init prefix + 2 random prefixes) = 8 lines
+    assert len(L) == 8
+    # exact init prefix for NM: ends with INIT<k0>,<k1> and has token 0 inside initial design
+    init_line = L[2]
+    prefix_part, target_part = init_line.split(MARKER)
+    assert prefix_part.count("|") == 7 and "*0|" in prefix_part
+    assert target_part == f"{k[7][0]},{k[7][1]}"
+    assert init_line == make_history("NM", k[:7], y[:7], 7).get_prompt() + f"{k[7][0]},{k[7][1]}"
+    # val split emits full lines only (no prefixes)
+    val_L = lines_of({**t, "split": "val"}, args)
+    assert len(val_L) == 2
+
+
 def test_student_prompt():
     rollout = pytest.importorskip("evaluation.rollout")
     k, y = run()

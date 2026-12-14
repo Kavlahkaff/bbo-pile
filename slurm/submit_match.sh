@@ -6,7 +6,7 @@
 set -euo pipefail
 [[ -f slurm/match_student.sbatch ]] || { echo "run from the repo root" >&2; exit 1; }
 source slurm/variants.sh
-unset TEMP TAGS
+unset TEMP TEMP_FIRST TEMP_SWITCH SPLIT TAGS
 mkdir -p logs
 case "${1:-}" in
 teachers) echo "teachers: $(sbatch --parsable --export=ALL slurm/match_teachers.sbatch)" ;;

@@ -255,6 +255,11 @@ def main(
     if loss_weights is not None:
         loss_weights = torch.tensor(loss_weights, dtype=torch.float, device=fabric.device).detach().clone()
 
+    pad_token_id = getattr(data, "pad_token_id", None)
+    mask_until_id = getattr(data, "mask_until_id", None)
+    if pad_token_id is not None or mask_until_id is not None:
+        fabric.print(f"Target masking enabled: pad_token_id={pad_token_id}, mask_until_id={mask_until_id}")
+
     fit(
         fabric=fabric,
         devices=devices,
@@ -267,20 +272,23 @@ def main(
         train=train,
         eval=eval,
         loss_weights=loss_weights,
+        pad_token_id=pad_token_id,
+        mask_until_id=mask_until_id,
     )
 
     # Save final checkpoint
     save_checkpoint(fabric, state, tokenizer_dir, out_dir / "final" / "lit_model.pth")
 
     total_tokens = state["iter_num"] * train.micro_batch_size * model.max_seq_length * fabric.world_size
+    elapsed = max(time.perf_counter() - train_time, 1e-9)
 
     # Print formatted output
     separator = "-" * 40
     fabric.print(separator)
     fabric.print("| Performance")
     fabric.print(f"| - Total tokens  : {total_tokens:,}")
-    fabric.print(f"| - Training Time : {(time.perf_counter() - train_time):.2f} s")
-    fabric.print(f"| - Tok/sec       : {total_tokens / train_time:.2f} tok/s")
+    fabric.print(f"| - Training Time : {elapsed:.2f} s")
+    fabric.print(f"| - Tok/sec       : {total_tokens / elapsed:.2f} tok/s")
     fabric.print("| " + "-" * 40)
 
     if fabric.device.type == "cuda":
@@ -288,6 +296,26 @@ def main(
         fabric.print("| Memory Usage")
         fabric.print(f"| - Memory Used   : {memory_used:.2f} GB")
     fabric.print(separator)
+
+
+def mask_targets(
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    pad_token_id: Optional[int] = None,
+    mask_until_id: Optional[int] = None,
+) -> torch.Tensor:
+    """Mask padding tokens and (optionally) everything up to and including `mask_until_id` in input_ids.
+    When `input_ids[:, p] == mask_until_id`, `targets[:, p]` is the first unmasked target (the token right after it)."""
+    if pad_token_id is None and mask_until_id is None:
+        return targets
+    targets = targets.clone()
+    if pad_token_id is not None:
+        targets[targets == pad_token_id] = -100
+    if mask_until_id is not None:
+        seen = (input_ids == mask_until_id).cumsum(dim=1) > 0
+        has = seen[:, -1:]
+        targets = targets.masked_fill(has & ~seen, -100)
+    return targets
 
 
 def fit(
@@ -302,16 +330,24 @@ def fit(
     eval: EvalArgs,
     num_nodes: int = 1,
     loss_weights: Optional[torch.Tensor] = None,
+    pad_token_id: Optional[int] = None,
+    mask_until_id: Optional[int] = None,
 ) -> None:
     model = state["model"]
     optimizer = state["optimizer"]
 
     if eval.initial_validation:
-        val_loss = validate(fabric, model, val_dataloader, max_iters=eval.max_iters, loss_weights=loss_weights)
+        val_loss = validate(
+            fabric, model, val_dataloader, max_iters=eval.max_iters,
+            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+        )
         val_loss = f"{val_loss:.3f}"
     else:
         fabric.print("Verifying settings ...")
-        validate(fabric, model, val_dataloader, max_iters=2, verbose=False, loss_weights=loss_weights)  # sanity check
+        validate(
+            fabric, model, val_dataloader, max_iters=2, verbose=False,
+            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+        )  # sanity check
         val_loss = "n/a"
 
     throughput = ThroughputMonitor(fabric, window_size=5)
@@ -354,6 +390,7 @@ def fit(
 
         input_ids = train_data[:, 0 : model.max_seq_length].contiguous().long()
         targets = train_data[:, 1 : (model.max_seq_length + 1)].contiguous().long()
+        targets = mask_targets(input_ids, targets, pad_token_id=pad_token_id, mask_until_id=mask_until_id)
 
         is_accumulating = state["iter_num"] % train.gradient_accumulation_iters(devices, num_nodes) != 0
         with fabric.no_backward_sync(model, enabled=is_accumulating):
@@ -409,7 +446,10 @@ def fit(
 
         if val_dataloader is not None and not is_accumulating and state["step_count"] % eval.interval == 0:
             t0 = time.perf_counter()
-            val_loss = validate(fabric, model, val_dataloader, max_iters=eval.max_iters, loss_weights=loss_weights)
+            val_loss = validate(
+                fabric, model, val_dataloader, max_iters=eval.max_iters,
+                loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+            )
             val_loss = val_loss.item()
             td = time.perf_counter() - t0
 
@@ -423,7 +463,10 @@ def fit(
 
     # Final validation
     if eval.final_validation:
-        val_loss = validate(fabric, model, val_dataloader, max_iters=eval.max_iters, loss_weights=loss_weights)
+        val_loss = validate(
+            fabric, model, val_dataloader, max_iters=eval.max_iters,
+            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+        )
         metrics = {"val_loss": val_loss, "val_ppl": math.exp(val_loss)}
         fabric.log_dict(metrics, step=state["iter_num"])
         fabric.print(f"Final evaluation | val loss: {val_loss.item():.3f} | val ppl: {math.exp(val_loss):.3f}")
@@ -437,6 +480,8 @@ def validate(
     max_iters: int,
     verbose: bool = True,
     loss_weights: Optional[torch.Tensor] = None,
+    pad_token_id: Optional[int] = None,
+    mask_until_id: Optional[int] = None,
 ) -> torch.Tensor:
     fabric.barrier()
     if verbose:
@@ -449,6 +494,7 @@ def validate(
             break
         input_ids = batch[:, 0 : model.max_seq_length].contiguous().long()
         targets = batch[:, 1 : (model.max_seq_length + 1)].contiguous().long()
+        targets = mask_targets(input_ids, targets, pad_token_id=pad_token_id, mask_until_id=mask_until_id)
         logits = model(input_ids)
         loss = chunked_cross_entropy(logits, targets, weight=loss_weights)
         losses.append(loss)

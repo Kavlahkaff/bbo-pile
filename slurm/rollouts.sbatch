@@ -11,5 +11,6 @@
 #SBATCH --output=logs/%x-%A_%a.out
 # Capella. Closed-loop rollouts on the test functions. Resubmitting resumes.
 source slurm/common.sh gpu
-python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" --tags $TAGS --temperature "$TEMP" \
+python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" --split "$SPLIT" --families $FAMILIES \
+  --tags $TAGS --temperature "$TEMP" "${TEMP_SCHED_ARGS[@]}" \
   --shard "$SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT" --output "$ROLLOUTS/${RUN}_$SLURM_ARRAY_TASK_ID.jsonl"

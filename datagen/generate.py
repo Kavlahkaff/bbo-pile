@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from datagen.functions import FAMILIES, HELD_OUT
+from datagen.functions import FAMILIES, FAMILIES_V3, HELD_OUT
 
 BASE, N_TEST, N_VAL = 100_000, 500, 500
 SEEDS = {"test": 5, "val": 2, "train": 2}
@@ -36,12 +36,12 @@ def split_of(j):
 def run_function(job):
     from datagen.functions import Function
     from datagen.optimizers import OPTIMIZERS, Q, initial_design, run
-    family, i, split, opts = job
+    family, i, split, opts, nm_dedup, gp_warped = job
     fn, lines = Function(family, i), []
     for seed in range(SEEDS[split]):
         n_init = len(initial_design(fn.i, seed))
         for opt in opts or OPTIMIZERS:
-            X = run(opt, fn, seed)
+            X = run(opt, fn, seed, nm_dedup=nm_dedup, gp_warped=gp_warped)
             y = fn(X)
             lines.append(json.dumps({"fid": fn.fid, "family": family, "group": fn.group, "i": fn.i, "split": split,
                                      "seed": seed, "opt": opt, "n_init": n_init,
@@ -78,6 +78,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--train", type=int, default=99_996, help="gp train functions (others: a third)")
+    ap.add_argument("--families", nargs="+", default=list(FAMILIES_V3), choices=FAMILIES,
+                    help="families to generate (default: v3 families; include fourier for v4)")
+    ap.add_argument("--nm_dedup", action="store_true", help="cache already-evaluated grid points in Nelder-Mead")
+    ap.add_argument("--gp_warped", action="store_true", help="use rank-Gaussian output warping in GP-UCB")
     ap.add_argument("--limit", type=int, default=None, help="debug: only the first N jobs of this task")
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--n_tasks", type=int, default=1)
@@ -85,7 +89,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    jobs = [(fam, BASE + j, split_of(j), None) for j in range(N_TEST + N_VAL + a.train) for fam in FAMILIES
+    jobs = [(fam, BASE + j, split_of(j), None, a.nm_dedup, a.gp_warped)
+            for j in range(N_TEST + N_VAL + a.train) for fam in a.families
             if j < N_TEST or j < N_TEST + sum(n_functions(fam, s, a.train) for s in ("val", "train"))]
     jobs = jobs[a.task::a.n_tasks][:a.limit]
     path = out / f"traj_{a.task:05d}.jsonl"

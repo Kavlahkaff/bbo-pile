@@ -40,6 +40,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", required=True)
     ap.add_argument("--rollouts", nargs="+", required=True)
+    ap.add_argument("--split", choices=["test", "val"], default="test")
     ap.add_argument("--output", default=None)
     a = ap.parse_args(argv)
     runs = {}
@@ -52,18 +53,29 @@ def main(argv=None):
             runs[d["fid"], d["seed"], d["tag"]] = d
     S = pd.DataFrame([row(d, f"student:{d['tag']}") for d in runs.values()])
     keys = set(zip(S.fid, S.seed))
-    T = pd.DataFrame([row(t, f"teacher:{t['opt']}") for t in read(a.corpus, "test") if (t["fid"], t["seed"]) in keys])
-    R = pd.concat([S, T], ignore_index=True)
-    out = [f"{len(keys)} (function, seed) pairs; runs per arm: {R.groupby('who').size().to_dict()}",
+    T = pd.DataFrame([row(t, f"teacher:{t['opt']}") for t in read(a.corpus, a.split) if (t["fid"], t["seed"]) in keys])
+    # Instance-level oracle: better of teacher:GP and teacher:NM on each (fid, seed)
+    O_rows = []
+    if len(T):
+        gp_nm = T[T.who.isin(["teacher:GP", "teacher:NM"])]
+        for (fid, seed), g in gp_nm.groupby(["fid", "seed"]):
+            if len(g) == 2:
+                best = g.loc[g["mean_lr"].idxmin()].copy()
+                best["who"] = "oracle:instance"
+                O_rows.append(best)
+    R = pd.concat([S, T] + ([pd.DataFrame(O_rows)] if O_rows else []), ignore_index=True)
+    out = [f"split={a.split}; {len(keys)} (function, seed) pairs; runs per arm: {R.groupby('who').size().to_dict()}",
            R.groupby(["family", "who"])[METRICS + ["repeat"]].mean().round(3).to_string()]
     tags = sorted(S.who.unique())
     comps = [(f"student:{o}", f"teacher:{o}", "imitation") for o in OPTIMIZERS if f"student:{o}" in tags]
     for fam, Q in R.groupby("family"):
-        out.append(f"\n== {fam} (winner {WINNER[fam]}{", HELD OUT" if fam in HELD_OUT else ""})")
+        out.append(f"\n== {fam} (winner {WINNER[fam]}{', HELD OUT' if fam in HELD_OUT else ''})")
         cs = list(comps)
         t = "student:BEST"
         if t in tags:
             cs += [(t, f"teacher:{WINNER[fam]}", "selection vs winning teacher")]
+            if "oracle:instance" in Q.who.values:
+                cs += [(t, "oracle:instance", "selection vs instance oracle")]
             cs += [(t, f"student:{o}", "same model, fixed tag") for o in OPTIMIZERS if f"student:{o}" in tags]
         for x, y, what in cs:
             d, _ = diff(Q, x, y, "mean_lr")
@@ -71,13 +83,16 @@ def main(argv=None):
             _, w = diff(Q, x, y, "final")
             out.append(f"  {what:29} {x} - {y}: mean_lr {d}  lin {l}  final win rate {w:.2f}")
     F = R[~R.family.isin(HELD_OUT)].groupby(["family", "who"]).mean_lr.mean().unstack("who")
-    M = (F.loc[["gp"]].mean() + F.drop(index="gp").mean()) / 2
-    fixed = M[[f"student:{o}" for o in OPTIMIZERS if f"student:{o}" in tags]] if comps else M[[]]
-    if len(fixed):
-        out.append(f"\nTrained families, gp 1/2 and the others 1/2 (mean_lr): best single tag {fixed.idxmin()} {fixed.min():.3f}")
-        t = "student:BEST"
-        if t in tags:
-            out.append(f"  {t}: {M[t]:.3f} (best single tag - this: {fixed.min() - M[t]:+.3f})")
+    if "gp" in F.index and len(F.drop(index="gp")):
+        M = (F.loc[["gp"]].mean() + F.drop(index="gp").mean()) / 2
+        fixed = M[[f"student:{o}" for o in OPTIMIZERS if f"student:{o}" in tags]] if comps else M[[]]
+        if len(fixed):
+            out.append(f"\nTrained families, gp 1/2 and the others 1/2 (mean_lr): best single tag {fixed.idxmin()} {fixed.min():.3f}")
+            t = "student:BEST"
+            if t in tags:
+                out.append(f"  {t}: {M[t]:.3f} (best single tag - this: {fixed.min() - M[t]:+.3f})")
+                if "oracle:instance" in M.index:
+                    out.append(f"  oracle:instance: {M['oracle:instance']:.3f} (student:BEST - oracle:instance: {M[t] - M['oracle:instance']:+.3f})")
     text = "\n".join(out)
     print(text)
     if a.output:

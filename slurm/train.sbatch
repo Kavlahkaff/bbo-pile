@@ -14,8 +14,8 @@ export LITDATA_POSIX_FAST=0 #should prevent dropping the workerwith the least da
 CFG_DIR=configs/generated/$RUN
 rm -rf "$CFG_DIR"
 python configs/generate_configs.py --base_path "$WORK" --version selection_v1 --dataset "$NAME" --models "$MODEL" --tokens "$TOKENS" \
-  --lrs "$LR" --seeds "$MODEL_SEED" --bsz 16 --vocab_size "$(cat "$VOCAB_FILE")" --max_seq_length 1024 \
-  --min_tokens_per_param 0 --run_prefix "${NAME}_" --out_dir "$CFG_DIR"
+  --lrs "$LR" --seeds "$MODEL_SEED" --bsz "$BSZ" --vocab_size "$(cat "$VOCAB_FILE")" --max_seq_length "$MAX_SEQ_LENGTH" \
+  "${TRAIN_EXTRA_ARGS[@]}" --min_tokens_per_param 0 --run_prefix "${NAME}_" --out_dir "$CFG_DIR"
 CFG=$(ls "$CFG_DIR"/*.yaml)
 sed -i "s#^tokenizer_dir: .*#tokenizer_dir: $TOK#; s#^out_dir: .*#out_dir: $CKPT#" "$CFG"
 LOGGER=(); [[ -n "${WANDB_API_KEY:-}" ]] || LOGGER=(--logger_name csv)
