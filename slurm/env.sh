@@ -1,4 +1,10 @@
-# Paths and environments; edit here only. WORK must be reachable from Barnard (CPU) and Capella (GPU).
+# Paths and environments; edit here only. WORK must be reachable from Barnard (CPU) and Capella/Alpha (GPU).
+SLURM_ACCOUNT=${SLURM_ACCOUNT:-p_neurasearch}
+SLURM_PARTITION=${SLURM_PARTITION:-}
+SLURM_QOS=${SLURM_QOS:-}
+SBATCH_ARGS=(--account="$SLURM_ACCOUNT")
+if [[ -n $SLURM_PARTITION ]]; then SBATCH_ARGS+=(--partition="$SLURM_PARTITION"); fi
+if [[ -n $SLURM_QOS ]]; then SBATCH_ARGS+=(--qos="$SLURM_QOS"); fi
 CORPUS_VERSION=${CORPUS_VERSION:-v3}   # v3: existing corpus (untouched); v4: dedup NM + fourier held-out
 if [[ $CORPUS_VERSION == v4 ]]; then
   WORK=${WORK:-/data/horse/ws/luth474h-fmbo/optimizer_selection_v4}
@@ -10,8 +16,8 @@ else
   FAMILIES=${FAMILIES:-"gp rosen sector powers ellipsoid"}
 fi
 CORPUS=${CORPUS:-$WORK/corpus}
-MODULES_CPU="release/2026 GCCcore/14.2.0 Python/3.13.1"
-MODULES_GPU="release/25.06 GCCcore/13.3.0 Python/3.12.3 CUDA/13.0.0"
+MODULES_CPU=${MODULES_CPU:-"release/2026 GCCcore/14.2.0 Python/3.13.1"}
+MODULES_GPU=${MODULES_GPU:-"release/25.06 GCCcore/13.3.0 Python/3.12.3 CUDA/13.0.0"}
 VENV_CPU=${VENV_CPU:-/data/horse/ws/luth474h-fmbo/bbo-pile/.venv-datagen}
 VENV_GPU=${VENV_GPU:-/data/horse/ws/luth474h-fmbo/bbo-pile/.venv-litgpt}
 WANDB_ENV_FILE=${WANDB_ENV_FILE:-${REPO:-$PWD}/.env.wandb}

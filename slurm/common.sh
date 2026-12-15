@@ -12,7 +12,7 @@ esac
 module load $MODULES
 [[ -f $VENV/bin/activate ]] || { echo "[FATAL] no venv $VENV (set it in slurm/env.sh)" >&2; exit 1; }
 source "$VENV/bin/activate"
-if [[ $1 == gpu ]] && ! nvidia-smi &>/dev/null; then echo "[FATAL] no GPU visible (submit from Capella)" >&2; exit 1; fi
+if [[ $1 == gpu ]] && ! nvidia-smi &>/dev/null; then echo "[FATAL] no GPU visible (submit from Capella or Alpha)" >&2; exit 1; fi
 if [[ -f $WANDB_ENV_FILE ]]; then set -a; source "$WANDB_ENV_FILE"; set +a; fi
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 mkdir -p "$WORK"

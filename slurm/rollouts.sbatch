@@ -9,8 +9,9 @@
 #SBATCH --mem=16G
 #SBATCH --time=08:00:00
 #SBATCH --output=logs/%x-%A_%a.out
-# Capella. Closed-loop rollouts on the test functions. Resubmitting resumes.
+# Capella/Alpha. Closed-loop rollouts on the test/val functions. Resubmitting resumes.
 source slurm/common.sh gpu
+BATCH_ARG=(); if [[ -n ${ROLLOUT_BATCH:-} ]]; then BATCH_ARG=(--batch "$ROLLOUT_BATCH"); fi
 python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" --split "$SPLIT" --families $FAMILIES \
-  --tags $TAGS --temperature "$TEMP" "${TEMP_SCHED_ARGS[@]}" \
+  --tags $TAGS --temperature "$TEMP" "${TEMP_SCHED_ARGS[@]}" "${BATCH_ARG[@]}" \
   --shard "$SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT" --output "$ROLLOUTS/${RUN}_$SLURM_ARRAY_TASK_ID.jsonl"

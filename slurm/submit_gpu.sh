@@ -32,10 +32,15 @@ sys.exit(share < 0.9)
 PY
     checked+=" $NAME "
   fi
-  if [[ ${DRY:-0} == 1 ]]; then echo "would submit $RUN"; continue; fi
+  case "$MODEL" in
+    qwen3_80M) limit=08:00:00; def_rtime=04:00:00 ;;    # 30M needs 1.75 h, 80M an estimated 4-5 h
+    qwen3_30M) limit=04:00:00; def_rtime=02:00:00 ;;
+    *)         limit=04:00:00; def_rtime=01:00:00 ;;
+  esac
+  rtime=${ROLLOUT_TIME:-$def_rtime}
+  if [[ ${DRY:-0} == 1 ]]; then echo "would submit $RUN (${SBATCH_ARGS[*]} train=$limit rollouts=$rtime)"; continue; fi
   mkdir -p "$WORK/submitted"; mkdir "$WORK/submitted/$RUN"       # blocks a second submission
-  case "$MODEL" in qwen3_80M) limit=08:00:00 ;; *) limit=04:00:00 ;; esac      # 30M needs 1.75 h, 80M an estimated 4-5 h
-  t=$(sbatch --parsable --export=ALL --time="$limit" --job-name="sel-train-$RUN" slurm/train.sbatch </dev/null); t=${t%%;*}
-  b=$(sbatch --parsable --export=ALL --job-name="sel-rollouts-$RUN" --kill-on-invalid-dep=yes --dependency=afterok:"$t" slurm/rollouts.sbatch </dev/null); b=${b%%;*}
+  t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="sel-train-$RUN" slurm/train.sbatch </dev/null); t=${t%%;*}
+  b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="sel-rollouts-$RUN" --kill-on-invalid-dep=yes --dependency=afterok:"$t" slurm/rollouts.sbatch </dev/null); b=${b%%;*}
   echo "$RUN: train=$t rollouts=$b"
 done < <(runs)

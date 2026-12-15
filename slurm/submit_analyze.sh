@@ -11,8 +11,8 @@ while read -r -a r; do
   if [[ ! -e $ROLLOUTS/${RUN}_0.jsonl ]]; then echo "skipped $RUN: no rollouts"; continue; fi
   ARGS+=" --run $(label "${r[@]}")=$ROLLOUTS/$RUN"
   if [[ -e $REPORTS/$RUN.txt ]]; then echo "kept $REPORTS/$RUN.txt"; continue; fi
-  echo "$RUN: $(sbatch --parsable --export=ALL --job-name="sel-analyze-$RUN" slurm/analyze.sbatch </dev/null)"
+  echo "$RUN: $(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --job-name="sel-analyze-$RUN" slurm/analyze.sbatch </dev/null)"
 done < <(runs)
 [[ -n $ARGS ]] || { echo "no rollouts found" >&2; exit 1; }
 export OUT=$REPORTS/compare_$(date +%Y%m%d_%H%M%S).txt
-echo "compare -> $OUT: $(sbatch --parsable --export=ALL slurm/compare.sbatch)"
+echo "compare -> $OUT: $(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" slurm/compare.sbatch)"

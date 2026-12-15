@@ -10,6 +10,6 @@ default_vars="log log_marker"
 for v in ${VARIANTS:-$default_vars}; do
   use "$v" qwen3_5M 2.4B 5e-3 0
   if [[ -e $DATA || -e $WORK/export/$NAME ]]; then echo "exists, skipped: $NAME"; continue; fi
-  if [[ -n ${AFTER:-} ]]; then dep="--kill-on-invalid-dep=yes --dependency=afterok:$AFTER"; else dep=; fi
-  echo "prepare $v=$(sbatch --parsable --export=ALL --job-name="sel-prepare-$v" $dep slurm/prepare.sbatch)"
+  if [[ -n ${AFTER:-} ]]; then dep=(--kill-on-invalid-dep=yes --dependency="afterok:$AFTER"); else dep=(); fi
+  echo "prepare $v=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --job-name="sel-prepare-$v" "${dep[@]}" slurm/prepare.sbatch)"
 done
