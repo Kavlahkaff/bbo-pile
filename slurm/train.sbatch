@@ -11,7 +11,7 @@
 # Capella. Trains $MODEL on data set $NAME -> $CKPT
 source slurm/common.sh gpu
 export LITDATA_POSIX_FAST=0 #should prevent dropping the workerwith the least data to avoid data loss
-CFG_DIR=configs/generated/$RUN
+CFG_DIR=configs/generated/${CORPUS_VERSION}_$RUN
 rm -rf "$CFG_DIR"
 python configs/generate_configs.py --base_path "$WORK" --version selection_v1 --dataset "$NAME" --models "$MODEL" --tokens "$TOKENS" \
   --lrs "$LR" --seeds "$MODEL_SEED" --bsz "$BSZ" --vocab_size "$(cat "$VOCAB_FILE")" --max_seq_length "$MAX_SEQ_LENGTH" \
