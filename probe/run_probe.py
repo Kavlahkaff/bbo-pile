@@ -50,6 +50,7 @@ from probe.optimizers import (
     has_bobyqa,
     initial_design,
     run_optimizer,
+    warmup_imports,
 )
 
 PROBE_BASE_IDX = 200_000  # strictly disjoint from v3/v4 corpus indices (BASE = 100_000)
@@ -563,6 +564,7 @@ def main(argv=None):
     t0 = time.time()
     if todo:
         if a.workers <= 1:
+            warmup_imports()
             with open(path, "a") as fh:
                 for idx, j in enumerate(todo, 1):
                     _, lines = _run_unit(j)
@@ -571,7 +573,7 @@ def main(argv=None):
                     if idx % max(1, len(todo) // 10) == 0:
                         print(f"  {idx}/{len(todo)} jobs ({(time.time() - t0) / 60:.1f} min)", flush=True)
         else:
-            with get_context("spawn").Pool(a.workers) as pool, open(path, "a") as fh:
+            with get_context("spawn").Pool(a.workers, initializer=warmup_imports) as pool, open(path, "a") as fh:
                 for idx, (_, lines) in enumerate(pool.imap_unordered(_run_unit, todo, chunksize=1), 1):
                     fh.write("\n".join(lines) + "\n")
                     fh.flush()

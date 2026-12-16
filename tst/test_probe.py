@@ -199,6 +199,9 @@ def test_p5_xseed_vbs_zero_winners_curse():
     res = _compute_xseed_vbs_sbs(P_sel, P_eval, "null_test", max_k=4)
     row4 = res[res["K"] == 4].iloc[0]
     assert abs(row4["VBS_gain_over_SBS"]) < 0.03, f"Winner's curse leaked into xseed VBS: {row4['VBS_gain_over_SBS']}"
+    # Confirm percentage doesn't blow up to +-1e9 when VBS gain <= 0
+    if row4["VBS_gain_over_SBS"] <= 1e-4:
+        assert np.isnan(row4["pct_of_full_VBS_gain"]) or abs(row4["pct_of_full_VBS_gain"]) < 1e4
     # Confirm naive in-sample VBS would indeed have shown a large positive fake gain
     assert row4["insample_VBS_mean_lr"] < -0.10
 

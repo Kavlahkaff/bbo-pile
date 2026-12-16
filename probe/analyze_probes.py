@@ -472,7 +472,8 @@ def _compute_xseed_vbs_sbs(P_sel: pd.DataFrame, P_eval: pd.DataFrame, tag: str, 
             loo[o] = round(eval_rem - xseed_vbs, 4)
 
         ent = float(-sum(p * np.log2(p) for p in shares.values if p > 0))
-        denom = max(global_sbs_eval - full_xseed_vbs, 1e-9)
+        denom = global_sbs_eval - full_xseed_vbs
+        pct_full = round(100.0 * (global_sbs_eval - xseed_vbs) / denom, 1) if denom > 1e-4 else np.nan
         rows.append({
             "scope": tag,
             "K": k,
@@ -484,7 +485,7 @@ def _compute_xseed_vbs_sbs(P_sel: pd.DataFrame, P_eval: pd.DataFrame, tag: str, 
             "VBS_mean_lr": round(xseed_vbs, 4),
             "insample_VBS_mean_lr": round(best_sel_vbs, 4),
             "VBS_gain_over_SBS": round(global_sbs_eval - xseed_vbs, 4),
-            "pct_of_full_VBS_gain": round(100.0 * (global_sbs_eval - xseed_vbs) / denom, 1),
+            "pct_of_full_VBS_gain": pct_full,
             "winner_entropy_bits": round(ent, 3),
             "win_shares": json.dumps({o: round(float(shares.get(o, 0.0)), 3) for o in combo_list}),
             "loo_marginal_drop": json.dumps(loo),
@@ -706,7 +707,9 @@ def analyze_p5_rf_selector_baseline(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -
                         dp[te] = clf.predict(X_d_te[te])
                     diag_accs[dkey] = round(float(balanced_accuracy_score(y_eval, dp)), 3)
 
-                gain_denom = max(global_sbs_lr - xseed_vbs_lr, 1e-9)
+                gain_denom = global_sbs_lr - xseed_vbs_lr
+                pct_sel = round(100.0 * (global_sbs_lr - sel_lr) / gain_denom, 1) if gain_denom > 1e-4 else np.nan
+                pct_fam = round(100.0 * (global_sbs_lr - fam_lr) / gain_denom, 1) if gain_denom > 1e-4 else np.nan
                 rows.append({
                     "dim": int(dim),
                     "K": k,
@@ -723,8 +726,8 @@ def analyze_p5_rf_selector_baseline(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -
                     "family_oracle_mean_lr": round(fam_lr, 4),
                     "family_oracle_bal_acc": round(fam_bal, 3),
                     "xseed_VBS_mean_lr": round(xseed_vbs_lr, 4),
-                    "pct_xseed_VBS_gain_captured": round(100.0 * (global_sbs_lr - sel_lr) / gain_denom, 1),
-                    "family_oracle_pct_VBS_gain": round(100.0 * (global_sbs_lr - fam_lr) / gain_denom, 1),
+                    "pct_xseed_VBS_gain_captured": pct_sel,
+                    "family_oracle_pct_VBS_gain": pct_fam,
                     "gap_to_xseed_VBS": round(sel_lr - xseed_vbs_lr, 4),
                     **diag_accs,
                 })
@@ -918,6 +921,8 @@ def main(argv=None):
         md_v2.append("## P4 — Fine-Grained Noise Crossovers & `log_tokens` Incumbent-Jitter Audit")
         piv_p4 = dom_p4.pivot_table(index=["dim", "family"], columns="noise_label", values="winner", aggfunc="first")
         md_v2.append("\n```\n" + piv_p4.to_string() + "\n```\n")
+        mis_piv = dom_p4.pivot_table(index="dim", columns="noise_label", values="incumbent_mismatch", aggfunc="mean").round(3)
+        md_v2.append("### Mean `incumbent_mismatch` Rate by Noise Level\n```\n" + mis_piv.to_string() + "\n```\n")
 
     df_p5 = df[df["probe"] == "P5"]
     if not df_p5.empty:

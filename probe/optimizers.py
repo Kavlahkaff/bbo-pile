@@ -92,6 +92,23 @@ def has_bobyqa() -> bool:
         return False
 
 
+_WARMED_UP = False
+
+
+def warmup_imports() -> None:
+    """Pre-import optional optimizer & benchmark packages once per worker process BEFORE timing starts,
+    so shared-filesystem cold-import latency never contaminates `elapsed_ms` or Stage-1 cost projections."""
+    global _WARMED_UP
+    if _WARMED_UP:
+        return
+    for mod in ("ioh", "pybobyqa", "cma", "optuna", "sklearn.ensemble"):
+        try:
+            __import__(mod)
+        except Exception:
+            pass
+    _WARMED_UP = True
+
+
 def get_backend_info() -> dict[str, str]:
     """Report exact active optimizer & benchmark backends so silent fallbacks are impossible to miss."""
     info: dict[str, str] = {}
@@ -989,6 +1006,7 @@ def run_optimizer(
 
     Returns (X, y_obs, y_clean, elapsed_ms) with len == budget.
     """
+    warmup_imports()
     t0 = time.perf_counter()
     key = f"{fn.fid}|{seed}|{opt_name}|{budget}|{int(snap_grid)}|{fn.noise_mode}:{fn.noise_sigma}"
     ev = _Evaluator(fn, X0, budget, seed, snap_grid=snap_grid, dedup=True)
