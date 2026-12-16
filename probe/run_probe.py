@@ -19,19 +19,35 @@ import numpy as np
 from datagen.functions import seed_of
 from probe import DEFAULT_Q
 from probe.landscapes import (
+    BBOB_FAMILIES,
     MIXED_FAMILIES,
     PROBE_A_FAMILIES,
     PROBE_B_FAMILIES,
     PROBE_C_FAMILIES,
+    PROBE_P1_FAMILIES,
+    PROBE_P2_FAMILIES,
+    PROBE_P3_FAMILIES,
+    PROBE_P4_FAMILIES,
+    PROBE_P5_FAMILIES,
+    PROBE_P6_FAMILIES,
     ProbeFunction,
     discover_real_hpo_tasks,
+    extract_ela_features,
 )
 from probe.optimizers import (
     PROBE_A_OPTS,
     PROBE_B_OPTS,
     PROBE_C_OPTS,
     PROBE_D_OPTS,
+    PROBE_P1_OPTS,
+    PROBE_P2_OPTS,
+    PROBE_P3_OPTS,
+    PROBE_P4_OPTS,
+    PROBE_P5_OPTS,
+    PROBE_P6_OPTS,
     SNAP_AUDIT_OPTS,
+    get_backend_info,
+    has_bobyqa,
     initial_design,
     run_optimizer,
 )
@@ -48,50 +64,44 @@ def _has_ioh() -> bool:
 
 
 def extract_landscape_features(X: np.ndarray, y: np.ndarray, t: int) -> list[float]:
-    """Compact scale-invariant landscape meta-features extracted from the first t evaluations (for shortcut audit)."""
-    t = min(int(t), len(y))
-    Xt = np.asarray(X[:t], float)
-    yt = np.asarray(y[:t], float)
-    if t < 3:
-        return [0.0] * 10
-    y_min, y_max = float(yt.min()), float(yt.max())
-    y_span = max(y_max - y_min, 1e-12)
-    yn = (yt - y_min) / y_span
-    med = float(np.median(yn))
-    q10, q25, q75, q90 = [float(v) for v in np.percentile(yn, [10.0, 25.0, 75.0, 90.0])]
-    iqr = max(q75 - q25, 1e-9)
-    skew_proxy = (q90 + q10 - 2.0 * med) / max(q90 - q10, 1e-9)
-    tail_ratio = (q90 - q10) / iqr
-    # Fraction of exact/near ties (captures tree/step plateaus)
-    ysort = np.sort(yn)
-    tie_frac = float(np.mean(np.diff(ysort) < 1e-4))
-    # Nearest-neighbor slope |dy|/dx (captures local ruggedness / Lipschitz constant)
-    diff_x = Xt[:, None, :] - Xt[None, :, :]
-    dist = np.linalg.norm(diff_x, axis=-1)
-    np.fill_diagonal(dist, np.inf)
-    nn_idx = np.argmin(dist, axis=1)
-    nn_dist = np.maximum(dist[np.arange(t), nn_idx], 1e-6)
-    nn_slope = np.abs(yn - yn[nn_idx]) / nn_dist
-    slope_med = float(np.log1p(np.median(nn_slope)))
-    slope_p90 = float(np.log1p(np.percentile(nn_slope, 90.0)))
-    # Boundary proximity of incumbent (detects linear_slope / corner_logscale)
-    x_best = Xt[int(np.argmin(yt))]
-    bnd_dist = float(np.min(np.minimum(x_best, 1.0 - x_best)))
-    # Improvement progress in second half of prefix
-    half = max(1, t // 2)
-    imp_ratio = float(min(yn[:half]) - min(yn))
-    # Spatial spread of evaluated points
-    x_spread = float(np.mean(np.std(Xt, axis=0)))
-    return [
-        round(med, 5), round(iqr, 5), round(skew_proxy, 5), round(min(tail_ratio, 20.0), 5),
-        round(tie_frac, 5), round(min(slope_med, 20.0), 5), round(min(slope_p90, 20.0), 5),
-        round(bnd_dist, 5), round(imp_ratio, 5), round(x_spread, 5),
-    ]
+    """20 scale-invariant ELA landscape meta-features extracted from the first t evaluations."""
+    return extract_ela_features(X, y, t=t)
+
+
+def check_required_deps(probe: str, strict: bool = False) -> dict[str, str]:
+    """Inspect active probe backends; fail loudly when strict=True and a required package is missing or downgraded."""
+    info = get_backend_info()
+    needed_bbob = probe in ("A", "B", "C", "snap", "P1", "P2", "P3", "P4", "P6")
+    needed_bobyqa = probe in ("P1", "P2", "P3", "P4", "P5", "P6")
+    needed_cma = probe in ("A", "B", "C", "D", "snap", "P1", "P4", "P5", "P6")
+    needed_tpe = probe in ("A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6")
+
+    missing: list[str] = []
+    if needed_bbob and info["ioh"] == "missing":
+        missing.append("ioh (needed for official BBOB f1..f24)")
+    if needed_bobyqa and info["bobyqa"] == "missing":
+        missing.append("Py-BOBYQA (needed for BOBYQA optimizer)")
+    if needed_cma and info["cma"] == "numpy_fallback":
+        missing.append("cma (pycma missing; would silently fall back to pure-NumPy CMA)")
+    if needed_tpe and info["tpe"] == "numpy_fallback":
+        missing.append("optuna (missing; would silently fall back to pure-NumPy TPE)")
+
+    if missing:
+        msg = f"Missing required probe dependencies for probe={probe}: " + "; ".join(missing)
+        if strict:
+            raise RuntimeError(msg + ". Install with: pip install -r requirements-probe.txt")
+        print(f"[WARN] {msg}", flush=True)
+    return info
+
+
+def _filter_opts(opts: list[str], bobyqa_ok: bool) -> list[str]:
+    return [o for o in opts if bobyqa_ok or o != "BOBYQA"]
 
 
 def build_jobs(probe: str, smoke: bool = False) -> list[dict[str, Any]]:
     """Build deterministic list of unit jobs (one function x dim x budget x noise x snap -> all seeds x opts)."""
     has_ioh = _has_ioh()
+    bobyqa_ok = has_bobyqa()
     jobs: list[dict[str, Any]] = []
 
     if probe == "A":
@@ -208,6 +218,155 @@ def build_jobs(probe: str, smoke: bool = False) -> list[dict[str, Any]]:
                             "dim": dim, "budget": 50, "noise_mode": "none", "noise_sigma": 0.0,
                             "snap_grid": snap_grid, "seeds": seeds, "opts": list(SNAP_AUDIT_OPTS),
                         })
+
+    # ---------------------------------------------------------------------------------- Probe v2 (P1 - P6)
+    elif probe == "P1":
+        # Strong GP (LogEI / YJ-LogEI / Rank-LogEI) vs Strong Local Search (BOBYQA / NM / POWELL / LBFGS_FD)
+        # across ALL 24 official BBOB functions + 6 v4 custom families at 2D (T=50) & 4D (T=100)
+        opts = _filter_opts(list(PROBE_P1_OPTS), bobyqa_ok)
+        if smoke:
+            fams_2d = ["bbob_f06", "bbob_f10", "bbob_f15", "gp", "rosen"]
+            fams_4d = ["bbob_f10", "bbob_f15", "gp"]
+            slices = [(2, 25, fams_2d, 2, 1), (4, 25, fams_4d, 2, 1)]
+        else:
+            fams = list(PROBE_P1_FAMILIES)
+            if not has_ioh:
+                fams = [f for f in fams if not f.startswith("bbob_f")]
+            slices = [(2, 50, fams, 50, 3), (4, 100, fams, 30, 3)]
+        for dim, budget, fams, n_fn, seeds in slices:
+            if not has_ioh:
+                fams = [f for f in fams if not f.startswith("bbob_f")]
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P1|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P1", "family": fam, "i": PROBE_BASE_IDX + 100_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
+
+    elif probe == "P2":
+        # BBOB-disjoint procedural generator diversity + like-for-like 2D RFF fidelity (gp_circ_med vs gp_rff / gp_rff_512)
+        opts = _filter_opts(list(PROBE_P2_OPTS), bobyqa_ok)
+        if smoke:
+            fams_2d = ["gp_circ_med", "gp_rff", "mlp_prior", "valley_gen", "multibasin_gen"]
+            fams_4d = ["gp_rff", "mlp_prior", "valley_gen"]
+            slices = [(2, 25, fams_2d, 2, 1), (4, 25, fams_4d, 2, 1)]
+        else:
+            fams_2d = list(PROBE_P2_FAMILIES)
+            fams_4d = [f for f in PROBE_P2_FAMILIES if f not in ("gp", "gp_circ_med", "gp_rff_512")]
+            slices = [(2, 50, fams_2d, 40, 3), (4, 100, fams_4d, 25, 3)]
+        for dim, budget, fams, n_fn, seeds in slices:
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P2|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P2", "family": fam, "i": PROBE_BASE_IDX + 110_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
+
+    elif probe == "P3":
+        # Dimensionality x Budget scaling + Hvarfner sqrt(d) GP lengthscale prior ablation
+        opts = _filter_opts(list(PROBE_P3_OPTS), bobyqa_ok)
+        if smoke:
+            fams = ["gp_rff", "valley_gen", "bbob_f12"]
+            grid = [(2, 25), (4, 25)]
+            n_fn, seeds = 2, 1
+        else:
+            fams = list(PROBE_P3_FAMILIES)
+            grid = [(2, 50), (4, 50), (4, 100), (6, 75), (6, 100), (8, 100), (8, 150)]
+            n_fn, seeds = 25, 2
+        if not has_ioh:
+            fams = [f for f in fams if not f.startswith("bbob_f")]
+        for dim, budget in grid:
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P3|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P3", "family": fam, "i": PROBE_BASE_IDX + 120_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
+
+    elif probe == "P4":
+        # Fine-grained noise crossovers & log_tokens noisy-incumbent stability audit
+        opts = _filter_opts(list(PROBE_P4_OPTS), bobyqa_ok)
+        if smoke:
+            fams = ["gp_rff", "valley_gen"]
+            dims = [2]
+            noises = [("none", 0.0), ("homoscedastic", 0.01), ("homoscedastic", 0.15)]
+            n_fn, seeds, budget = 2, 1, 25
+        else:
+            fams = list(PROBE_P4_FAMILIES)
+            dims = [2, 4]
+            noises = [
+                ("none", 0.0),
+                ("homoscedastic", 0.002),
+                ("homoscedastic", 0.01),
+                ("homoscedastic", 0.05),
+                ("homoscedastic", 0.15),
+                ("hetero", 0.08),
+            ]
+            n_fn, seeds, budget = 30, 3, 50
+        if not has_ioh:
+            fams = [f for f in fams if not f.startswith("bbob_f")]
+        for dim in dims:
+            for n_mode, n_sig in noises:
+                for fam in fams:
+                    for j in range(n_fn):
+                        jobs.append({
+                            "job_id": f"P4|{fam}|d{dim}|{n_mode}:{n_sig}|{j}",
+                            "probe": "P4", "family": fam, "i": PROBE_BASE_IDX + 130_000 + j,
+                            "dim": dim, "budget": budget, "noise_mode": n_mode, "noise_sigma": n_sig,
+                            "snap_grid": True, "seeds": seeds, "opts": opts,
+                        })
+
+    elif probe == "P5":
+        # Portfolio pruning (multi-metric VBS-SBS), 6-seed instance label stability & Reviewer-#2 ELA+RF/GBDT regret baseline
+        opts = _filter_opts(list(PROBE_P5_OPTS), bobyqa_ok)
+        if smoke:
+            slices = [
+                (2, 25, ["gp_rff", "valley_gen", "multibasin_gen"], 4, 4),
+            ]
+        else:
+            slices = [
+                (2, 50, list(PROBE_P5_FAMILIES), 200, 6),
+                (4, 75, list(PROBE_P5_FAMILIES[:8]), 100, 6),
+            ]
+        for dim, budget, fams, n_fn, seeds in slices:
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P5|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P5", "family": fam, "i": PROBE_BASE_IDX + 140_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
+
+    elif probe == "P6":
+        # Q=1000 snapping loss audit (especially BOBYQA & LBFGS_FD) + teacher cost & imitability
+        opts = _filter_opts(list(PROBE_P6_OPTS), bobyqa_ok)
+        if smoke:
+            fams = ["gp_rff", "valley_gen"]
+            grid = [(2, 25)]
+            n_fn, seeds = 2, 1
+        else:
+            fams = list(PROBE_P6_FAMILIES)
+            grid = [(2, 50), (6, 100)]
+            n_fn, seeds = 25, 2
+        if not has_ioh:
+            fams = [f for f in fams if not f.startswith("bbob_f")]
+        for dim, budget in grid:
+            for snap_grid in (True, False):
+                for fam in fams:
+                    for j in range(n_fn):
+                        jobs.append({
+                            "job_id": f"P6|{fam}|d{dim}|b{budget}|s{int(snap_grid)}|{j}",
+                            "probe": "P6", "family": fam, "i": PROBE_BASE_IDX + 150_000 + j,
+                            "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                            "snap_grid": snap_grid, "seeds": seeds, "opts": opts,
+                        })
     else:
         raise ValueError(f"Unknown probe: {probe!r}")
     return jobs
@@ -232,9 +391,25 @@ def _evaluate_fn(fn: ProbeFunction, job: dict[str, Any]) -> list[str]:
         n_init = len(X0)
         for opt in job["opts"]:
             X, y_obs, y_clean, elapsed_ms = run_optimizer(opt, fn, X0, budget, sd, snap_grid=snap_grid)
-            lr = fn.log_regret(y_clean)
+            # Honest recommended-point scoring: at step t, the optimizer recommends argmin_{j<=t} y_obs[j],
+            # scored by its true clean value y_clean[best_obs_idx[t]] (identical to oracle min when noise=0).
+            best_obs_idx = np.empty(len(y_obs), dtype=int)
+            cur = 0
+            for t_i in range(len(y_obs)):
+                if y_obs[t_i] < y_obs[cur]:
+                    cur = t_i
+                best_obs_idx[t_i] = cur
+            rec_clean = y_clean[best_obs_idx]
+            lr = fn.log_regret_raw(rec_clean)
+            lr_oracle = fn.log_regret(y_clean)
+
             q_pts = [tuple(np.rint(np.clip(p, 0.0, 1.0) * (DEFAULT_Q - 1)).astype(int).tolist()) for p in X]
             rep = float(np.mean([q_pts[t] in set(q_pts[:t]) for t in range(n_init, len(q_pts))])) if len(q_pts) > n_init else 0.0
+            below_lo = bool(float(y_clean.min()) < fn.lo - 1e-12)
+            # Tie-safe incumbent mismatch: compares clean values (not raw indices), so ties on tree/step are NOT mismatches
+            cln_best_val = np.minimum.accumulate(y_clean)
+            tol = 1e-9 * max(fn.iqr, 1e-9)
+            inc_mismatch = float(np.mean(rec_clean[n_init:] > cln_best_val[n_init:] + tol)) if len(y_obs) > n_init else 0.0
             rec = {
                 "job_id": job["job_id"],
                 "probe": job["probe"],
@@ -254,11 +429,17 @@ def _evaluate_fn(fn: ProbeFunction, job: dict[str, Any]) -> list[str]:
                 "mean_lr": round(float(lr.mean()), 5),
                 "final_lr": round(float(lr[-1]), 5),
                 "auc_floor3": round(float(np.maximum(lr, -3.0).mean()), 5),
+                "oracle_mean_lr": round(float(lr_oracle.mean()), 5),
+                "oracle_final_lr": round(float(lr_oracle[-1]), 5),
                 "repeat_rate": round(rep, 4),
+                "below_lo": below_lo,
+                "incumbent_mismatch": round(inc_mismatch, 4),
                 "elapsed_ms": round(elapsed_ms, 2),
                 "approx_tokens": approx_tokens,
                 "init_feats": extract_landscape_features(X, y_obs, n_init),
+                "t15_feats": extract_landscape_features(X, y_obs, 15),
                 "t20_feats": extract_landscape_features(X, y_obs, 20),
+                "t25_feats": extract_landscape_features(X, y_obs, 25),
                 "t35_feats": extract_landscape_features(X, y_obs, 35),
             }
             lines.append(json.dumps(rec))
@@ -313,19 +494,64 @@ def run_real_hpo_slice(out: Path, smoke: bool, max_tasks: int):
             print(f"  done real HPO task {fn.fid} (dim={fn.dim})", flush=True)
 
 
+def run_p2_ela_reference(out: Path, smoke: bool):
+    """Compute ground-truth 256-Sobol 20-D ELA features for all 24 official BBOB + P2 procedural generators (task 0)."""
+    from scipy.stats import qmc
+
+    path = out / "probe_P2_ela_ref.jsonl"
+    has_ioh = _has_ioh()
+    bbob_fams = list(BBOB_FAMILIES) if has_ioh else []
+    proc_fams = list(PROBE_P2_FAMILIES)
+    if smoke:
+        bbob_fams = bbob_fams[:4]
+        proc_fams = ["gp_circ_med", "gp_rff", "mlp_prior", "valley_gen", "multibasin_gen"]
+        slices = [(2, 3), (4, 2)]
+    else:
+        slices = [(2, 40), (4, 25)]
+
+    all_fams = bbob_fams + proc_fams
+    rows = []
+    for dim, n_fn in slices:
+        for fam in all_fams:
+            if dim > 2 and fam in ("gp", "gp_circ_med", "gp_rff_512"):
+                continue
+            for j in range(n_fn):
+                fn = ProbeFunction(fam, PROBE_BASE_IDX + 115_000 + j, dim=dim)
+                rng = np.random.default_rng(seed_of("ela-ref", fn.fid))
+                X = qmc.Sobol(dim, scramble=True, seed=rng).random_base2(8)  # 256 points
+                y = fn.eval_clean(X)
+                rows.append(json.dumps({
+                    "probe": "P2_ela",
+                    "suite": fn.suite,
+                    "family": fn.family,
+                    "group": fn.group,
+                    "fid": fn.fid,
+                    "dim": dim,
+                    "ela": extract_ela_features(X, y),
+                }))
+    path.write_text("\n".join(rows) + "\n")
+    print(f"[INFO] Wrote {len(rows)} ground-truth 256-Sobol ELA reference vectors to {path}", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--probe", required=True, choices=["A", "B", "C", "D", "snap"])
+    ap.add_argument("--probe", required=True, choices=["A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--n_tasks", type=int, default=1)
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     ap.add_argument("--smoke", action="store_true", help="fast 1-2 minute smoke slice")
+    ap.add_argument("--strict_deps", action="store_true",
+                    help="fail loudly if ioh / Py-BOBYQA / cma / optuna are missing instead of skipping or falling back")
     ap.add_argument("--real_hpo_max", type=int, default=12, help="max cached real HPO tasks in Probe D")
     a = ap.parse_args(argv)
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    backend_info = check_required_deps(a.probe, strict=a.strict_deps)
+    if a.task == 0:
+        print(f"[INFO] probe={a.probe} backends: {backend_info}", flush=True)
+        (out / f"probe_env_{a.probe}.json").write_text(json.dumps({"probe": a.probe, "backends": backend_info}, indent=2) + "\n")
     all_jobs = build_jobs(a.probe, smoke=a.smoke)
     shard_jobs = all_jobs[a.task :: a.n_tasks]
     expected = {j["job_id"]: int(j["seeds"]) * len(j["opts"]) for j in shard_jobs}
@@ -354,6 +580,8 @@ def main(argv=None):
 
     if a.probe == "D" and a.task == 0:
         run_real_hpo_slice(out, smoke=a.smoke, max_tasks=a.real_hpo_max)
+    if a.probe == "P2" and a.task == 0:
+        run_p2_ela_reference(out, smoke=a.smoke)
 
     print(f"probe={a.probe} task={a.task} complete in {(time.time() - t0) / 60:.1f} min", flush=True)
 

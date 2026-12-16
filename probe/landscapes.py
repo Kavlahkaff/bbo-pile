@@ -35,10 +35,52 @@ BBOB_NAMES = {
 BBOB_FAMILIES = [f"bbob_f{i:02d}" for i in range(1, 25)]
 
 SYNTH_CONTINUOUS_FAMILIES = [
-    "gp", "gp_rff", "rosen", "sector", "powers", "ellipsoid", "fourier",
-    "gp_exp", "gp_nonstat", "gp_additive",
+    "gp", "gp_circ_med", "gp_rff", "gp_rff_512", "rosen", "sector", "powers", "ellipsoid", "fourier",
+    "gp_exp", "gp_nonstat", "gp_additive", "gp_input_warp", "gp_output_warp",
+    "mlp_prior", "symbolic_comp", "valley_gen", "multibasin_gen", "periodic_gen", "step_quantized",
     "rastrigin_rot", "ackley_rot", "schaffer_f7_rot", "gallagher_param", "linear_slope",
     "tree_surrogate", "active_subspace", "corner_logscale",
+]
+
+# BBOB-disjoint procedural generator candidates (no BBOB formula clones)
+PROCEDURAL_V2_FAMILIES = [
+    "gp_rff",
+    "gp_rff_512",
+    "gp_input_warp",
+    "gp_output_warp",
+    "gp_nonstat",
+    "gp_additive",
+    "active_subspace",
+    "mlp_prior",
+    "symbolic_comp",
+    "valley_gen",
+    "multibasin_gen",
+    "periodic_gen",
+    "tree_surrogate",
+    "step_quantized",
+    "corner_logscale",
+]
+
+PROBE_P1_FAMILIES = BBOB_FAMILIES + ["gp", "rosen", "sector", "powers", "ellipsoid", "fourier"]
+# P2 uses gp_circ_med (exact 2D circulant GP with median normalization) for a like-for-like check against gp_rff / gp_rff_512
+PROBE_P2_FAMILIES = ["gp_circ_med"] + PROCEDURAL_V2_FAMILIES
+PROBE_P3_FAMILIES = [
+    "gp_rff", "gp_input_warp", "gp_output_warp", "mlp_prior",
+    "valley_gen", "multibasin_gen", "periodic_gen", "tree_surrogate",
+    "bbob_f06", "bbob_f10", "bbob_f12", "bbob_f22",
+]
+PROBE_P4_FAMILIES = [
+    "gp_rff", "gp_output_warp", "mlp_prior", "valley_gen",
+    "multibasin_gen", "tree_surrogate", "bbob_f10", "bbob_f12",
+]
+PROBE_P5_FAMILIES = [
+    "gp_rff", "gp_input_warp", "gp_output_warp", "gp_nonstat",
+    "mlp_prior", "symbolic_comp", "valley_gen", "multibasin_gen",
+    "periodic_gen", "tree_surrogate",
+]
+PROBE_P6_FAMILIES = [
+    "gp_rff", "gp_output_warp", "mlp_prior", "valley_gen",
+    "multibasin_gen", "tree_surrogate", "bbob_f10", "bbob_f15",
 ]
 
 MIXED_FAMILIES = [
@@ -104,10 +146,11 @@ def _eval_rff(X: np.ndarray, omega: np.ndarray, phase: np.ndarray, weights: np.n
     return np.cos(X @ omega.T + phase[None, :]) @ weights
 
 
-def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, n_sobol: int = 4096, n_polish: int = 6):
+def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, n_sobol: int = 4096, n_polish: int = 10):
     """Estimate (lo, hi, iqr) on [0,1]^dim using scrambled Sobol + quick L-BFGS-B polish for lo."""
     rng = np.random.default_rng(seed)
-    m = int(math.ceil(math.log2(max(n_sobol, 64))))
+    n_eff = max(n_sobol, 8192 if dim >= 6 else 4096)
+    m = int(math.ceil(math.log2(max(n_eff, 64))))
     pts = qmc.Sobol(dim, scramble=True, seed=rng).random_base2(m)
     vals = np.asarray(fn_eval(pts), float)
     lo = float(vals.min())
@@ -125,7 +168,7 @@ def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, n_sobol: int = 409
                     pts[idx],
                     method="L-BFGS-B",
                     bounds=bounds,
-                    options={"maxiter": 40},
+                    options={"maxiter": 60},
                 )
                 if np.isfinite(res.fun) and res.fun < lo:
                     lo = float(res.fun)
@@ -134,6 +177,149 @@ def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, n_sobol: int = 409
     if hi <= lo + 1e-12:
         hi = float(max(vals.max(), lo + 1.0))
     return lo, hi, iqr
+
+
+def _polish_tree_surrogate(trees, dim: int, pts: np.ndarray, vals: np.ndarray, n_starts: int = 32, n_passes: int = 3) -> float:
+    """Coordinate-wise exact discrete interval search over all tree split midpoints to find tight global minimum lo."""
+    # Collect unique split thresholds per coordinate across all trees
+    coord_mids = []
+    for j in range(dim):
+        ts = [0.0, 1.0]
+        for dims_t, thresh_t, _, _ in trees:
+            m = dims_t == j
+            if np.any(m):
+                ts.extend(thresh_t[m].tolist())
+        u = np.unique(np.asarray(ts, float))
+        mids = 0.5 * (u[:-1] + u[1:])
+        coord_mids.append(mids if len(mids) > 0 else np.array([0.5]))
+
+    best_idx = np.argsort(vals)[: min(n_starts, len(vals))]
+    cur = pts[best_idx].copy()
+    cur_v = vals[best_idx].copy()
+    for _ in range(n_passes):
+        improved = False
+        for j in range(dim):
+            mids = coord_mids[j]
+            m_len = len(mids)
+            # Evaluate all midpoints along coord j for all starts in one vectorized batch
+            cand = np.repeat(cur, m_len, axis=0)
+            cand[:, j] = np.tile(mids, len(cur))
+            cv = _eval_random_trees(cand, trees).reshape(len(cur), m_len)
+            best_m = np.argmin(cv, axis=1)
+            best_mv = cv[np.arange(len(cur)), best_m]
+            better = best_mv < cur_v - 1e-12
+            if np.any(better):
+                cur[better, j] = mids[best_m[better]]
+                cur_v[better] = best_mv[better]
+                improved = True
+        if not improved:
+            break
+    return float(min(vals.min(), cur_v.min()))
+
+
+ELA_FEATURE_NAMES = [
+    "med_yn", "iqr_yn", "q10_yn", "q90_yn",
+    "skew_proxy", "kurt_proxy", "tail_ratio", "log_span_ratio",
+    "tie_frac", "nn_slope_med", "nn_slope_p90", "nn_slope_iqr",
+    "fdc_spearman", "lin_r2", "quad_r2", "local_min_frac",
+    "bnd_dist_best", "center_dist_best", "imp_ratio_half", "x_spread",
+]
+
+
+def extract_ela_features(X: np.ndarray, y: np.ndarray, t: Optional[int] = None) -> list[float]:
+    """20 scale-invariant Exploratory Landscape Analysis (ELA) meta-features from the first t evaluations.
+
+    Used both for ground-truth BBOB vs procedural generator feature-space coverage (P2) and for
+    the static/dynamic tabular meta-selector baseline (P5, Reviewer #2).
+    """
+    from scipy.stats import spearmanr
+
+    n_all = len(y)
+    t_eff = n_all if t is None else min(int(t), n_all)
+    if t_eff < 4:
+        return [0.0] * len(ELA_FEATURE_NAMES)
+    Xt = np.asarray(X[:t_eff], float)
+    yt = np.asarray(y[:t_eff], float)
+    d = Xt.shape[1]
+
+    y_min, y_max = float(yt.min()), float(yt.max())
+    y_span = max(y_max - y_min, 1e-12)
+    yn = (yt - y_min) / y_span
+
+    q05, q10, q25, med, q75, q90, q95 = [float(v) for v in np.percentile(yn, [5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0])]
+    iqr = max(q75 - q25, 1e-9)
+    skew_proxy = (q90 + q10 - 2.0 * med) / max(q90 - q10, 1e-9)
+    kurt_proxy = (q95 - q05) / iqr
+    tail_ratio = (q90 - q10) / iqr
+    # Log-domain dynamic range ratio: distinguishes heavy-tailed polynomials from bounded Gaussian fields
+    ly = np.log10(np.maximum(yn, 1e-6))
+    lq05, lq10, lq50, lq90 = [float(v) for v in np.percentile(ly, [5.0, 10.0, 50.0, 90.0])]
+    log_span_ratio = (lq90 - lq10) / max(abs(lq50 - lq05), 0.1)
+
+    ysort = np.sort(yn)
+    tie_frac = float(np.mean(np.diff(ysort) < 1e-4))
+
+    diff_x = Xt[:, None, :] - Xt[None, :, :]
+    dist = np.linalg.norm(diff_x, axis=-1)
+    np.fill_diagonal(dist, np.inf)
+    nn_idx = np.argmin(dist, axis=1)
+    nn_dist = np.maximum(dist[np.arange(t_eff), nn_idx], 1e-6)
+    nn_slope = np.abs(yn - yn[nn_idx]) / nn_dist
+    slope_med = float(np.log1p(np.median(nn_slope)))
+    slope_p90 = float(np.log1p(np.percentile(nn_slope, 90.0)))
+    slope_iqr = float(np.log1p(np.percentile(nn_slope, 75.0) - np.percentile(nn_slope, 25.0)))
+
+    # Fitness-Distance Correlation (Spearman between y and distance to incumbent)
+    best_i = int(np.argmin(yt))
+    x_best = Xt[best_i]
+    d_best = np.linalg.norm(Xt - x_best[None, :], axis=1)
+    if float(np.std(d_best)) > 1e-12 and float(np.std(yn)) > 1e-12:
+        rho = spearmanr(d_best, yn).statistic
+        fdc = float(rho) if np.isfinite(rho) else 0.0
+    else:
+        fdc = 0.0
+
+    # Linear & diagonal-quadratic OLS R^2 on normalized y (ridge-stabilized for small t)
+    ss_tot = float(np.sum((yn - yn.mean()) ** 2))
+    lin_r2, quad_r2 = 0.0, 0.0
+    if ss_tot > 1e-12:
+        X_lin = np.column_stack([np.ones(t_eff), Xt])
+        reg_l = 1e-4 * np.eye(X_lin.shape[1]); reg_l[0, 0] = 0.0
+        try:
+            b_l = np.linalg.solve(X_lin.T @ X_lin + reg_l, X_lin.T @ yn)
+            lin_r2 = float(np.clip(1.0 - np.sum((yn - X_lin @ b_l) ** 2) / ss_tot, 0.0, 1.0))
+        except Exception:
+            lin_r2 = 0.0
+        if t_eff >= 2 * d + 2:
+            X_quad = np.column_stack([np.ones(t_eff), Xt, Xt ** 2])
+            reg_q = 1e-4 * np.eye(X_quad.shape[1]); reg_q[0, 0] = 0.0
+            try:
+                b_q = np.linalg.solve(X_quad.T @ X_quad + reg_q, X_quad.T @ yn)
+                quad_r2 = float(np.clip(1.0 - np.sum((yn - X_quad @ b_q) ** 2) / ss_tot, 0.0, 1.0))
+            except Exception:
+                quad_r2 = lin_r2
+        else:
+            quad_r2 = lin_r2
+
+    # Local minima fraction: strictly lower than ALL k_nb nearest neighbors (fixes pairwise broadcast bug)
+    k_nb = min(max(3, d + 1), t_eff - 1)
+    nb_idx = np.argpartition(dist, k_nb - 1, axis=1)[:, :k_nb]
+    local_min_frac = float(np.mean(np.all(yn[:, None] < yn[nb_idx] - 1e-6, axis=1)))
+
+    bnd_dist = float(np.min(np.minimum(x_best, 1.0 - x_best)))
+    center_dist = float(np.linalg.norm(x_best - 0.5) / math.sqrt(d))
+    half = max(1, t_eff // 2)
+    imp_ratio = float(min(yn[:half]) - min(yn))
+    x_spread = float(np.mean(np.std(Xt, axis=0)))
+
+    raw_feats = [
+        med, iqr, q10, q90,
+        skew_proxy, min(kurt_proxy, 30.0), min(tail_ratio, 20.0), min(log_span_ratio, 30.0),
+        tie_frac, min(slope_med, 20.0), min(slope_p90, 20.0), min(slope_iqr, 20.0),
+        fdc, lin_r2, quad_r2, local_min_frac,
+        bnd_dist, center_dist, imp_ratio, x_spread,
+    ]
+    return [round(float(v) if np.isfinite(v) else 0.0, 5) for v in raw_feats]
 
 
 def _build_random_trees(dim: int, rng: np.random.Generator, n_trees: int = 12, depth: int = 4):
@@ -214,10 +400,12 @@ class ProbeFunction:
             return "bbob"
         if family.startswith("mixed_hpo_"):
             return "mixed_hpo"
-        if family in ("tree_surrogate", "active_subspace", "corner_logscale"):
+        if family in ("tree_surrogate", "active_subspace", "corner_logscale", "step_quantized"):
             return "hpo_like_cont"
         if family in ("gp", "rosen", "sector", "powers", "ellipsoid", "fourier"):
             return "v4_core"
+        if family in ("mlp_prior", "symbolic_comp", "gp_input_warp", "gp_output_warp", "valley_gen", "multibasin_gen", "periodic_gen"):
+            return "proc_v2"
         return "bbo_synth"
 
     @property
@@ -238,10 +426,14 @@ class ProbeFunction:
     def _init_bbob(self):
         import ioh  # noqa: F401
         f_id = int(self.family.split("bbob_f")[1])
-        inst = (self.i % 500) + 1
+        inst = int(self.i) + 1  # No artificial 500-instance wrap; ioh supports distinct arbitrary instance IDs
         self._ioh_prob = ioh.get_problem(f_id, inst, self.dim, ioh.ProblemClass.BBOB)
         self._ioh_opt_y = float(self._ioh_prob.optimum.y)
-        self.spec = {"f_id": f_id, "bbob_name": BBOB_NAMES[f_id], "inst": inst}
+        opt_x = (np.asarray(self._ioh_prob.optimum.x, float) + 5.0) / 10.0
+        self.spec = {
+            "f_id": f_id, "bbob_name": BBOB_NAMES[f_id], "inst": inst,
+            "opt_center_dist": float(np.linalg.norm(opt_x - 0.5)),
+        }
         self.lo = 0.0
         rng = np.random.default_rng(seed_of(f"{self.family}-d{self.dim}-med", self.i))
         vals = self.eval_clean(rng.uniform(size=(4096, self.dim)))
@@ -251,36 +443,210 @@ class ProbeFunction:
 
     def _init_continuous(self):
         fam, i, d = self.family, self.i, self.dim
-        # Exact 2D continuity for v4 families
-        if d == 2 and fam in ("gp", "rosen", "sector", "powers", "ellipsoid", "fourier"):
-            self._base2d = Base2DFunction(fam, i)
+        # Exact 2D continuity for v4 families (+ gp_circ_med for like-for-like P2 RFF comparison using median hi)
+        if d == 2 and fam in ("gp", "gp_circ_med", "rosen", "sector", "powers", "ellipsoid", "fourier"):
+            base_fam = "gp" if fam == "gp_circ_med" else fam
+            self._base2d = Base2DFunction(base_fam, i)
             self.spec = dict(self._base2d.spec)
             self.spec["group"] = self._base2d.group
-            self.lo, self.hi = self._base2d.lo, self._base2d.hi
             rng = np.random.default_rng(seed_of(f"{fam}-d2-iqr", i))
-            vals = self._base2d(rng.uniform(size=(2048, 2)))
+            vals = self._base2d(rng.uniform(size=(4096, 2)))
+            self.lo = self._base2d.lo
+            if fam == "gp_circ_med":
+                self.hi = float(max(np.median(vals), self.lo + 1e-9))
+            else:
+                self.hi = self._base2d.hi
             q75, q25 = np.percentile(vals, [75.0, 25.0])
             self.iqr = float(max(q75 - q25, 1e-9))
             return
 
         rng = np.random.default_rng(seed_of(f"probe-{fam}-d{d}", i))
-        if fam in ("gp", "gp_rff", "gp_exp", "gp_nonstat"):
+        if fam in ("gp", "gp_circ_med", "gp_rff", "gp_rff_512", "gp_exp", "gp_nonstat", "gp_input_warp", "gp_output_warp"):
             kind = KINDS[i % 4]
             scale_d = math.sqrt(d / 2.0)
-            ls = np.exp(rng.uniform(math.log(0.08 * scale_d), math.log(0.55 * scale_d), size=d))
+            # Match 2D Base2DFunction LS_RANGE=(0.05, 0.50) identically at d=2
+            ls = np.exp(rng.uniform(math.log(0.05 * scale_d), math.log(0.50 * scale_d), size=d))
             var = float(np.exp(rng.uniform(math.log(0.25), math.log(4.0))))
-            omega, phase, weights = _sample_rff_params(kind, ls, var, d, rng, n_feat=256)
+            n_feat = 512 if fam in ("gp_rff_512", "gp_input_warp", "gp_output_warp") else 256
+            omega, phase, weights = _sample_rff_params(kind, ls, var, d, rng, n_feat=n_feat)
             self._rff = (omega, phase, weights)
-            self.spec = {"kind": kind, "group": kind, "ls": ls.tolist(), "var": var}
+            self._rff_std = math.sqrt(var)
+            self.spec = {"kind": kind, "group": kind, "ls": ls.tolist(), "var": var, "n_feat": n_feat}
             if fam == "gp_nonstat":
-                c = rng.uniform(0.15, 0.85, size=d)
+                c = rng.uniform(0.10, 0.90, size=d)
                 rad = float(rng.uniform(0.07, 0.16) * scale_d)
                 depth = float(rng.uniform(2.5, 4.5) * math.sqrt(var))
                 self._funnel = (c, rad, depth)
                 self.spec["funnel_rad"] = rad
+            elif fam == "gp_input_warp":
+                # Kumaraswamy per-coordinate monotone warp + Haar rotation -> non-stationary ridges & corner shifts
+                a_k = np.exp(rng.uniform(math.log(0.35), math.log(2.8), size=d))
+                b_k = np.exp(rng.uniform(math.log(0.35), math.log(2.8), size=d))
+                R_w = _haar_rotation(d, rng)
+                self._in_warp = (a_k, b_k, R_w)
+                self.spec["group"] = f"inwarp_{kind}"
+            elif fam == "gp_output_warp":
+                # Strictly increasing unclipped heavy-tail warp on unit-variance gn = g / sqrt(var)
+                mode = ["exp", "sinh", "pow"][i % 3]
+                if mode == "exp":
+                    alpha = float(rng.uniform(0.8, 2.2))
+                elif mode == "sinh":
+                    alpha = float(rng.uniform(0.8, 1.8))
+                else:
+                    alpha = float(rng.uniform(1.5, 3.5))
+                self._out_warp = (mode, alpha)
+                self.spec["group"] = f"outwarp_{mode}"
+                self.spec["alpha"] = alpha
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=6
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
             )
+            return
+
+        if fam == "mlp_prior":
+            # Random 2-3 hidden-layer neural-network prior (PFN / BBO-Pile inspired, zero BBOB formula overlap)
+            act = ["tanh", "sin", "gelu", "relu", "abs_smooth"][i % 5]
+            n_layers = int(rng.integers(2, 4))
+            h_dim = int(rng.choice([24, 48]))
+            R_in = _haar_rotation(d, rng)
+            cond = float(np.exp(rng.uniform(0.0, math.log(200.0))))
+            scales = np.exp(np.linspace(0.0, math.log(cond), d))
+            scales = scales / np.exp(np.mean(np.log(scales)))
+            freq_scale = float(rng.uniform(1.2, 3.5)) / math.sqrt(d / 2.0)
+            layers = []
+            in_d = d
+            for _ in range(n_layers):
+                W = rng.standard_normal((in_d, h_dim)) * math.sqrt(2.0 / in_d)
+                b = rng.uniform(-1.0, 1.0, size=h_dim)
+                layers.append((W, b))
+                in_d = h_dim
+            W_out = rng.standard_normal(h_dim) / math.sqrt(h_dim)
+            # Optional smooth bowl + optional power warp to diversify tail geometry
+            bowl_c = rng.uniform(0.05, 0.95, size=d)
+            bowl_w = float(rng.choice([0.0, 0.0, 0.5, 1.5]))
+            out_pow = float(rng.choice([1.0, 1.0, 2.0, 3.0]))
+            self._mlp = (act, R_in, scales * freq_scale, layers, W_out, bowl_c, bowl_w, out_pow)
+            self.spec = {"group": f"mlp_{act}", "act": act, "cond": cond, "bowl_w": bowl_w, "out_pow": out_pow}
+            self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
+            )
+            return
+
+        if fam == "symbolic_comp":
+            # Compositional blend of 3 distinct smooth/multimodal/asymmetric primitives (zero BBOB cloning)
+            atoms = []
+            for k_idx in range(3):
+                atype = ["quad", "wave", "well", "asym_ridge"][int(rng.integers(0, 4))]
+                R_a = _haar_rotation(d, rng)
+                c_a = rng.uniform(0.05, 0.95, size=d)
+                w_a = np.exp(rng.uniform(0.0, math.log(30.0), size=d))
+                w_a /= float(np.mean(w_a))
+                sc_a = float(rng.uniform(1.0, 4.0))
+                wt_a = float(rng.uniform(0.4, 1.5))
+                atoms.append((atype, R_a, c_a, w_a, sc_a, wt_a))
+            comb = ["sum", "smooth_min", "prod_mix"][i % 3]
+            out_exp = float(rng.choice([1.0, 1.0, 1.8]))
+            self._sym = (atoms, comb, out_exp)
+            self.spec = {"group": f"sym_{comb}", "comb": comb, "out_exp": out_exp}
+            self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
+            )
+            return
+
+        if fam == "valley_gen":
+            # Continuous-manifold anisotropic/curved valley (broad optima [0.05,0.95]^d + 15% boundary optima)
+            # Uses smooth random-frequency harmonic warp (NOT BBOB T_osz) and always includes non-ellipsoid structure.
+            R_v = _haar_rotation(d, rng)
+            c_v = rng.uniform(0.05, 0.95, size=d)
+            if rng.uniform() < 0.15:
+                n_bnd = int(rng.integers(1, min(d, 3) + 1))
+                for bj in rng.choice(d, size=n_bnd, replace=False):
+                    c_v[int(bj)] = float(rng.choice([0.0, 1.0]))
+            cond = float(np.exp(rng.uniform(0.0, math.log(1e5))))
+            exps_c = np.linspace(0.0, math.log(cond), d)
+            weights_v = np.exp(exps_c)
+            curv = float(rng.uniform(0.4, 2.5)) if rng.uniform() < 0.6 else 0.0
+            asym = float(np.exp(rng.uniform(math.log(2.5), math.log(25.0)))) if rng.uniform() < 0.5 else 1.0
+            warp_amp = float(rng.uniform(0.15, 0.45)) if rng.uniform() < 0.45 else 0.0
+            warp_freq = float(rng.uniform(3.0, 12.0))
+            p_exp = float(rng.uniform(1.4, 3.0))
+            # Prevent degeneration into plain rotated quadratic ellipsoid (f10-like)
+            if curv == 0.0 and asym == 1.0 and warp_amp == 0.0 and abs(p_exp - 2.0) < 0.4:
+                curv = float(rng.uniform(0.5, 2.0))
+            self._valley = (R_v, c_v, weights_v, curv, asym, warp_amp, warp_freq, p_exp)
+            cond_bin = "c_low" if cond < 30.0 else "c_mid" if cond < 1000.0 else "c_high"
+            self.spec = {
+                "group": f"valley_{cond_bin}", "cond": cond, "curv": curv,
+                "asym": asym, "warp_amp": warp_amp, "p_exp": p_exp,
+            }
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "multibasin_gen":
+            # Generalized multi-basin landscape with controllable global funnel strength gamma in [0, 1]
+            n_basins = int(rng.integers(4, 36))
+            centers = rng.uniform(0.05, 0.95, size=(n_basins, d))
+            heights = np.concatenate([[0.0], rng.uniform(0.08, 0.85, size=n_basins - 1)])
+            rotations = [_haar_rotation(d, rng) for _ in range(n_basins)]
+            conds = np.exp(rng.uniform(0.0, math.log(100.0), size=(n_basins, d)))
+            widths = rng.uniform(0.10, 0.35, size=n_basins) * math.sqrt(d / 2.0)
+            gamma = float(rng.uniform(0.0, 1.2))  # 0 = weak global structure, >0 = strong global funnel
+            self._multibasin = (centers, heights, rotations, conds, widths, gamma)
+            self.spec = {
+                "group": "mb_strong" if gamma > 0.5 else "mb_weak",
+                "n_basins": n_basins, "gamma": gamma,
+            }
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "periodic_gen":
+            # Rotated multi-frequency cosine + anisotropic quadratic bowl (interpolates Fourier <-> Rastrigin <-> bowl)
+            R_p = _haar_rotation(d, rng)
+            c_p = rng.uniform(0.05, 0.95, size=d)
+            freq = rng.uniform(1.0, 4.0, size=d) / math.sqrt(d / 2.0)
+            bowl_ratio = float(rng.uniform(0.1, 3.0))
+            ripple_amp = float(rng.uniform(0.5, 4.0))
+            cond_p = np.exp(rng.uniform(0.0, math.log(20.0), size=d))
+            self._periodic = (R_p, c_p, freq, bowl_ratio, ripple_amp, cond_p)
+            self.spec = {
+                "group": "per_high" if ripple_amp > 2.0 else "per_low",
+                "bowl_ratio": bowl_ratio, "ripple_amp": ripple_amp,
+            }
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "step_quantized":
+            # Non-uniform axis-aligned quantized plateaus over a rotated anisotropic smooth bowl.
+            # Center c_s sits on a randomly chosen cell midpoint so f(c_s) == 0.0 is the EXACT global minimum in any dim!
+            R_s = _haar_rotation(d, rng)
+            cond_s = np.exp(np.linspace(0.0, math.log(float(np.exp(rng.uniform(math.log(2.0), math.log(200.0))))), d))
+            bins = []
+            c_s = np.empty(d, dtype=float)
+            for j in range(d):
+                n_b = int(rng.integers(6, 20))
+                edges = np.sort(rng.uniform(0.02, 0.98, size=n_b - 1))
+                centers_b = np.concatenate([[0.0], edges, [1.0]])
+                mids = 0.5 * (centers_b[:-1] + centers_b[1:])
+                bins.append((edges, mids))
+                c_s[j] = float(mids[int(rng.integers(0, len(mids)))])
+            self._step_q = (R_s, c_s, cond_s, bins)
+            self.spec = {"group": "step_quantized"}
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
             return
 
         if fam == "gp_additive":
@@ -312,16 +678,20 @@ class ProbeFunction:
         if fam == "tree_surrogate":
             self._trees = _build_random_trees(d, rng, n_trees=14, depth=4)
             self.spec = {"group": "tree_surrogate"}
-            self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=8192, n_polish=0
-            )
+            bnd_rng = np.random.default_rng(seed_of(f"{fam}-d{d}-bnd", i))
+            pts = qmc.Sobol(d, scramble=True, seed=bnd_rng).random_base2(14)  # 16,384 Sobol points
+            vals = _eval_random_trees(pts, self._trees)
+            self.lo = _polish_tree_surrogate(self._trees, d, pts, vals, n_starts=32, n_passes=3)
+            self.hi = float(max(np.median(vals), self.lo + 1e-6))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
             return
 
         if fam == "active_subspace":
             k = max(1, min(2, d - 1)) if d <= 4 else max(2, d // 3)
             active_idx = sorted(rng.choice(d, size=k, replace=False).tolist())
-            sub_fam = ["gp_rff", "rosen", "gallagher_param"][i % 3]
-            if k == 1 and sub_fam == "rosen":
+            sub_fam = ["gp_rff", "valley_gen", "multibasin_gen"][i % 3]
+            if k == 1 and sub_fam == "valley_gen":
                 sub_fam = "gp_rff"
             self._active_idx = np.asarray(active_idx, dtype=int)
             self._sub_fn = ProbeFunction(sub_fam, i, dim=k)
@@ -547,11 +917,25 @@ class ProbeFunction:
             return out
 
         fam = self.family
-        if fam in ("gp", "gp_rff"):
+        if fam in ("gp", "gp_circ_med", "gp_rff", "gp_rff_512"):
             return _eval_rff(X, *self._rff)
+        if fam == "gp_input_warp":
+            a_k, b_k, R_w = self._in_warp
+            Xc = np.clip(X, 1e-6, 1.0 - 1e-6)
+            U = 1.0 - (1.0 - Xc ** a_k[None, :]) ** b_k[None, :]
+            Ur = (U - 0.5) @ R_w.T + 0.5
+            return _eval_rff(Ur, *self._rff)
+        if fam == "gp_output_warp":
+            gn = _eval_rff(X, *self._rff) / self._rff_std
+            mode, alpha = self._out_warp
+            if mode == "exp":
+                return np.exp(np.minimum(alpha * gn, 40.0))
+            if mode == "sinh":
+                return np.sinh(np.clip(alpha * gn, -25.0, 25.0))
+            return np.sign(gn) * (np.abs(gn) ** alpha)
         if fam == "gp_exp":
-            g = _eval_rff(X, *self._rff)
-            return np.exp(np.clip(2.0 * g, -10.0, 12.0))
+            gn = _eval_rff(X, *self._rff) / self._rff_std
+            return np.exp(np.minimum(2.0 * gn, 40.0))
         if fam == "gp_nonstat":
             base = _eval_rff(X, *self._rff)
             c, rad, depth = self._funnel
@@ -559,6 +943,91 @@ class ProbeFunction:
             return base - depth * np.exp(-0.5 * r2)
         if fam == "gp_additive":
             return sum(_eval_rff(X[:, j : j + 1], *p) for j, p in enumerate(self._add_parts))
+        if fam == "mlp_prior":
+            act, R_in, sc, layers, W_out, bowl_c, bowl_w, out_pow = self._mlp
+            h = ((X - 0.5) @ R_in.T) * sc[None, :]
+            for W, b in layers:
+                h = h @ W + b[None, :]
+                if act == "tanh":
+                    h = np.tanh(h)
+                elif act == "sin":
+                    h = np.sin(h)
+                elif act == "gelu":
+                    h = 0.5 * h * (1.0 + np.tanh(0.7978845608 * (h + 0.044715 * (h ** 3))))
+                elif act == "relu":
+                    h = np.maximum(h, 0.0)
+                else:
+                    h = np.sqrt(h * h + 0.05) - math.sqrt(0.05)
+            out = h @ W_out
+            if bowl_w > 0.0:
+                out = out + bowl_w * np.sum((X - bowl_c[None, :]) ** 2, axis=1)
+            if out_pow > 1.0:
+                out = np.sign(out) * (np.abs(out) ** out_pow)
+            return out
+        if fam == "symbolic_comp":
+            atoms, comb, out_exp = self._sym
+            vals_list = []
+            for atype, R_a, c_a, w_a, sc_a, wt_a in atoms:
+                Z = (X - c_a[None, :]) @ R_a.T
+                if atype == "quad":
+                    v = np.sum(w_a[None, :] * ((sc_a * Z) ** 2), axis=1)
+                elif atype == "wave":
+                    v = np.sum(w_a[None, :] * (1.0 - np.cos(2.0 * np.pi * sc_a * Z)), axis=1)
+                elif atype == "well":
+                    d2 = np.sum(w_a[None, :] * ((sc_a * Z) ** 2), axis=1)
+                    v = 1.0 - np.exp(-0.5 * d2)
+                else:
+                    Za = np.where(Z > 0, 3.0 * Z, Z)
+                    v = np.sqrt(np.sum(w_a[None, :] * (np.abs(sc_a * Za) ** 2.2), axis=1) + 1e-12)
+                vals_list.append(wt_a * v)
+            V = np.vstack(vals_list)
+            if comb == "sum":
+                out = V.sum(axis=0)
+            elif comb == "smooth_min":
+                out = -0.25 * np.log(np.mean(np.exp(np.clip(-4.0 * V, -40.0, 40.0)), axis=0))
+            else:
+                out = V[0] + 0.5 * V[1] * (1.0 + V[2])
+            if out_exp > 1.0:
+                out = np.sign(out) * (np.abs(out) ** out_exp)
+            return out
+        if fam == "valley_gen":
+            R_v, c_v, weights_v, curv, asym, warp_amp, warp_freq, p_exp = self._valley
+            Z = (X - c_v[None, :]) @ R_v.T
+            if warp_amp > 0.0:
+                # Smooth monotone random-frequency harmonic warp (zero at Z=0; NOT BBOB T_osz)
+                Z = Z + (warp_amp / warp_freq) * np.sin(warp_freq * Z)
+            if asym > 1.0:
+                Z = np.where(Z > 0, asym * Z, Z)
+            if curv > 0.0 and self.dim >= 2:
+                # Curved banana-like coupling between consecutive rotated coordinates (exact 0 at Z=0)
+                Zc = Z.copy()
+                Zc[:, 1:] = Z[:, 1:] - curv * (Z[:, :-1] ** 2)
+                Z = Zc
+            return np.sum(weights_v[None, :] * (np.abs(Z) ** p_exp), axis=1)
+        if fam == "multibasin_gen":
+            centers, heights, rotations, conds, widths, gamma = self._multibasin
+            best = np.full(len(X), np.inf)
+            for k in range(len(heights)):
+                Z = ((X - centers[k]) @ rotations[k].T) / widths[k]
+                d2 = np.sum(conds[k][None, :] * (Z ** 2), axis=1)
+                val = 1.0 - (1.0 - heights[k]) * np.exp(-0.5 * d2 / self.dim)
+                best = np.minimum(best, val)
+            funnel = gamma * np.sum((X - centers[0][None, :]) ** 2, axis=1) if gamma > 0.0 else 0.0
+            return np.maximum(best, 0.0) + funnel
+        if fam == "periodic_gen":
+            R_p, c_p, freq, bowl_ratio, ripple_amp, cond_p = self._periodic
+            Z = (X - c_p[None, :]) @ R_p.T
+            bowl = bowl_ratio * np.sum(cond_p[None, :] * (Z ** 2), axis=1)
+            ripple = ripple_amp * np.mean(1.0 - np.cos(2.0 * np.pi * freq[None, :] * Z), axis=1)
+            return bowl + ripple
+        if fam == "step_quantized":
+            R_s, c_s, cond_s, bins = self._step_q
+            Xq = np.empty_like(X)
+            for j, (edges, mids) in enumerate(bins):
+                idx = np.searchsorted(edges, X[:, j], side="right")
+                Xq[:, j] = mids[idx]
+            Z = (Xq - c_s[None, :]) @ R_s.T
+            return np.sum(cond_s[None, :] * (Z ** 2), axis=1)
         if fam == "fourier":
             freq, phase, amp = self._fourier
             return (np.cos(2.0 * np.pi * (X @ freq.T) + phase[None, :]) * amp[None, :]).sum(axis=1)
@@ -636,7 +1105,13 @@ class ProbeFunction:
         return self.eval_clean(X)
 
     def log_regret(self, y_clean: np.ndarray) -> np.ndarray:
+        """Cumulative best-visited log10 normalized regret (oracle best clean point up to step t)."""
         regret = np.maximum((np.minimum.accumulate(np.asarray(y_clean, float)) - self.lo) / max(self.hi - self.lo, 1e-12), 0.0)
+        return np.log10(regret + EPS)
+
+    def log_regret_raw(self, y_vals: np.ndarray) -> np.ndarray:
+        """Pointwise log10 normalized simple regret WITHOUT min-accumulate (used for noisy observed-incumbent scoring)."""
+        regret = np.maximum((np.asarray(y_vals, float) - self.lo) / max(self.hi - self.lo, 1e-12), 0.0)
         return np.log10(regret + EPS)
 
 

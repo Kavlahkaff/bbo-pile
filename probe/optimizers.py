@@ -56,6 +56,59 @@ SNAP_AUDIT_OPTS = [
     "GP_WARP", "GP_EI", "TURBO", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "CQR", "TPE",
 ]
 
+# Probe v2 portfolios (P1-P6): strong analytic LogEI GP teachers, joint-Cholesky TuRBO, BOBYQA, zero CQR bottleneck
+PROBE_P1_OPTS = [
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "GP_UCB", "GP_WARP", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD",
+    "CMA", "DE", "RF_BO", "TPE", "RS",
+]
+PROBE_P2_OPTS = [
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "GP_UCB", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "RF_BO", "TPE", "RS",
+]
+PROBE_P3_OPTS = [
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_LOGEI_FLAT", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "RF_BO", "TPE", "RS",
+]
+PROBE_P4_OPTS = [
+    "GP_NOISY_LOGEI", "GP_YJ_LOGEI", "GP_UCB", "TURBO",
+    "BOBYQA", "NM", "POWELL", "CMA", "TPE", "RF_BO", "RS",
+]
+PROBE_P5_OPTS = [
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE", "RS",
+]
+PROBE_P6_OPTS = [
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "RF_BO", "TPE",
+]
+
+
+def has_bobyqa() -> bool:
+    try:
+        import pybobyqa  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def get_backend_info() -> dict[str, str]:
+    """Report exact active optimizer & benchmark backends so silent fallbacks are impossible to miss."""
+    info: dict[str, str] = {}
+    for mod, key, fb in [
+        ("ioh", "ioh", "missing"),
+        ("pybobyqa", "bobyqa", "missing"),
+        ("cma", "cma", "numpy_fallback"),
+        ("optuna", "tpe", "numpy_fallback"),
+    ]:
+        try:
+            m = __import__(mod)
+            ver = getattr(m, "__version__", "installed")
+            info[key] = f"{mod}=={ver}"
+        except Exception:
+            info[key] = fb
+    return info
+
 
 def snap_point(x: np.ndarray, fn: ProbeFunction, snap_grid: bool = True, q: int = DEFAULT_Q) -> np.ndarray:
     """Clip to [0,1]^d and optionally snap continuous coords to token grid k/(q-1) and INT/CAT to bin centers."""
@@ -105,10 +158,13 @@ def _featurize(X: np.ndarray, fn: ProbeFunction) -> np.ndarray:
     return np.hstack(cols)
 
 
-def _warp_y(y_obs: np.ndarray, warped: bool = True) -> np.ndarray:
-    """Standardize maximization target (-y_obs), optionally applying rank-Gaussian (probit) warping."""
+def _warp_y(y_obs: np.ndarray, warped: str | bool = True) -> np.ndarray:
+    """Standardize maximization target (-y_obs) with warped in {'none'/False, 'rank'/True, 'yj'}."""
+    warp = "rank" if warped is True else "none" if warped is False else warped
+    if warp == "yj":
+        return gp_np.yeo_johnson_standardize(y_obs)
     raw = -np.asarray(y_obs, float)
-    if warped and len(raw) >= 3:
+    if warp == "rank" and len(raw) >= 3:
         u = (rankdata(raw) - 0.5) / len(raw)
         z = ndtri(np.clip(u, 1e-6, 1.0 - 1e-6))
     else:
@@ -251,10 +307,24 @@ def _propose_ei(gp: gp_np.GP, best_z: float, rng: np.random.Generator, raw: int 
     return best_x
 
 
-def _run_gp(ev: _Evaluator, key: str, warped: bool = False, acq: str = "ucb", fit_noise: bool = False):
+def _run_gp(
+    ev: _Evaluator,
+    key: str,
+    warped: str | bool = False,
+    acq: str = "ucb",
+    fit_noise: bool = False,
+    hvarfner_prior: bool = False,
+    use_map_api: bool = False,
+):
     d = ev.fn.dim
-    kind = "m52" if acq == "ei" else "m32"
-    ls_bounds = (0.02 * math.sqrt(d / 2.0), 2.0 * math.sqrt(d / 2.0))
+    kind = "m52" if acq in ("ei", "log_ei") else "m32"
+    if use_map_api or acq in ("ei", "log_ei"):
+        # Identical bounds/init/maxiter/os_prior for GP_LOGEI vs GP_LOGEI_FLAT;
+        # upper bound 10*sqrt(d) sits well above Hvarfner's prior median (4.11*sqrt(d)).
+        ls_bounds = (0.01 * math.sqrt(d), 10.0 * math.sqrt(d))
+    else:
+        scale_d = math.sqrt(d / 2.0)
+        ls_bounds = (0.02 * scale_d, 2.0 * scale_d)
     os_bounds = (0.05, 20.0)
     fallback = np.random.default_rng(seed_of("gp-fb", key))
     while ev.n < ev.budget:
@@ -262,15 +332,21 @@ def _run_gp(ev: _Evaluator, key: str, warped: bool = False, acq: str = "ucb", fi
         z = _warp_y(ev.y_obs_arr, warped=warped)
         rng = np.random.default_rng(seed_of(key, ev.n))
         try:
-            if fit_noise:
-                ls, var, noise = _fit_mle_noisy(X, z, kind, ls_bounds, os_bounds)
+            if use_map_api or acq in ("ei", "log_ei") or hvarfner_prior or fit_noise:
+                ls, var, noise, _ = gp_np.fit_map(
+                    X, z, kind, ls_bounds, os_bounds,
+                    noise=1e-6, fit_noise=fit_noise,
+                    hvarfner_prior=hvarfner_prior, os_prior=True,
+                )
             else:
                 noise = 1e-6
                 ls, var, _ = gp_np.fit_mle(X, z, kind, ls_bounds, os_bounds, noise=noise)
             gp = gp_np.GP(X, z, kind, ls, var, noise)
-            if acq == "ei":
+            if acq in ("ei", "log_ei"):
                 best_z = float(gp.predict(X)[0].max()) if fit_noise else float(z.max())
-                x = _propose_ei(gp, best_z, rng, raw=512 if d <= 6 else 1024, restarts=6)
+                raw_n = 256 if d <= 4 else 512
+                restarts = 6 if d <= 6 else 4
+                x, _ = gp_np.propose_log_ei(gp, best_z, restarts, raw_n, rng)
             else:
                 x, _ = gp_np.propose_ucb(gp, 4.0, 6 if d <= 6 else 4, 256 if d <= 6 else 512, rng)
         except Exception:
@@ -279,27 +355,32 @@ def _run_gp(ev: _Evaluator, key: str, warped: bool = False, acq: str = "ucb", fi
 
 
 def _run_turbo(ev: _Evaluator, key: str):
-    """Pure-NumPy TuRBO-1: local warped GP + Thompson sampling inside an adaptive hyperrectangle trust region."""
+    """Pure-NumPy TuRBO-1: local Yeo-Johnson warped GP + Hvarfner prior + EXACT joint Cholesky Thompson sampling
+    inside an adaptive lengthscale-weighted trust region, with faithful full-state restarts (Eriksson et al. 2019)."""
     d = ev.fn.dim
     rng = np.random.default_rng(seed_of("turbo", key))
     L_init, L_min, L_max = 0.8, 0.5 ** 6, 1.6
     succ_tol, fail_tol = 3, max(4, d)
+    n_init_tr = max(4, d + 1)
     L, succ, fail = L_init, 0, 0
     best_y = float(np.min(ev.y_obs_arr))
     tr_start = 0
+    ls_bounds = (0.01 * math.sqrt(d), 10.0 * math.sqrt(d))
 
     while ev.n < ev.budget:
         X = ev.X_arr[tr_start:]
         y = ev.y_obs_arr[tr_start:]
-        if len(X) < max(4, d + 1):
+        in_warmup = len(X) < n_init_tr
+        if in_warmup:
             x = ev.fn.sample_uniform(1, rng)[0]
         else:
-            z = _warp_y(y, warped=True)
+            z = _warp_y(y, warped="yj")
             center = X[int(np.argmin(y))]
             try:
-                ls, var, noise = _fit_mle_noisy(X, z, "m52") if ev.fn.noise_sigma > 0 else (*gp_np.fit_mle(
-                    X, z, "m52", (0.02, 2.5), (0.05, 20.0), noise=1e-5
-                )[:2], 1e-5)
+                ls, var, noise, _ = gp_np.fit_map(
+                    X, z, "m52", ls_bounds, (0.05, 20.0),
+                    noise=1e-5, fit_noise=(ev.fn.noise_sigma > 0), hvarfner_prior=True, os_prior=True,
+                )
                 gp = gp_np.GP(X, z, "m52", ls, var, noise)
                 # Lengthscale-weighted trust region around incumbent
                 weights = ls / np.exp(np.mean(np.log(np.maximum(ls, 1e-6))))
@@ -307,24 +388,35 @@ def _run_turbo(ev: _Evaluator, key: str):
                 half = 0.5 * L * weights
                 tr_lb = np.clip(center - half, 0.0, 1.0)
                 tr_ub = np.clip(center + half, 0.0, 1.0)
-                m_pow = min(10, max(8, int(math.ceil(math.log2(max(256, 64 * d))))))
+                m_pow = 8 if d <= 6 else 9
                 n_cand = 1 << m_pow
                 sobol = qmc.Sobol(d, scramble=True, seed=rng).random_base2(m_pow)
                 C = tr_lb[None, :] + sobol * (tr_ub - tr_lb)[None, :]
-                # Perturb only a subset of coordinates in higher dimensions (TuRBO coordinate masking)
+                if n_cand > 384:
+                    C = C[:384]
+                    n_cand = 384
                 prob_pert = min(20.0 / d, 1.0)
                 mask = rng.uniform(size=(n_cand, d)) < prob_pert
                 no_mask = ~mask.any(axis=1)
                 if no_mask.any():
                     mask[no_mask, rng.integers(0, d, size=int(no_mask.sum()))] = True
                 C = np.where(mask, C, center[None, :])
-                mu, sd = gp.predict(C)
-                # Posterior sample draw (diagonal Thompson sampling)
-                draw = mu + sd * rng.standard_normal(len(C))
+                mu, cov = gp.predict_cov(C)
+                try:
+                    L_post, _ = gp_np.chol(cov + 1e-6 * np.eye(len(C)))
+                    draw = mu + L_post @ rng.standard_normal(len(C))
+                except np.linalg.LinAlgError:
+                    sd = np.sqrt(np.maximum(np.diag(cov), 1e-12))
+                    draw = mu + sd * rng.standard_normal(len(C))
                 x = C[int(np.argmax(draw))]
             except Exception:
                 x = ev.fn.sample_uniform(1, rng)[0]
         vo = ev.eval_one(x, force_record=True)
+        if in_warmup:
+            # Fresh TR initialization points set the new TR's local best without burning fail counts
+            if vo < best_y:
+                best_y = vo
+            continue
         if vo < best_y - 1e-6 * max(abs(best_y), 1.0):
             best_y = vo
             succ += 1
@@ -339,8 +431,52 @@ def _run_turbo(ev: _Evaluator, key: str):
             L *= 0.5
             fail = 0
         if L < L_min:
+            # Full restart: discard collapsed TR points & reset local TR incumbent
             L, succ, fail = L_init, 0, 0
-            tr_start = max(0, ev.n - max(4, d))
+            tr_start = ev.n
+            best_y = float("inf")
+
+
+def _run_bobyqa(ev: _Evaluator, key: str):
+    """Derivative-free quadratic trust-region interpolation (Py-BOBYQA) with restarts until budget exhaustion."""
+    import pybobyqa  # type: ignore
+
+    d = ev.fn.dim
+    r = np.random.default_rng(seed_of("bobyqa", key))
+    lb = np.zeros(d, dtype=float)
+    ub = np.ones(d, dtype=float)
+    noisy = bool(ev.fn.noise_sigma > 0.0)
+    first = True
+    while ev.n < ev.budget:
+        if first:
+            x0 = np.clip(ev.pts[int(np.argmin(ev.y_obs))].copy(), 0.0, 1.0)
+            rhobeg = 0.15
+        else:
+            x0 = np.clip(r.uniform(0.05, 0.95, size=d), 0.0, 1.0)
+            rhobeg = 0.12
+        first = False
+        calls = [0]
+
+        def obj(x):
+            calls[0] += 1
+            if calls[0] > 300:
+                raise _Stuck
+            return ev.eval_one(np.asarray(x, float))
+
+        before = ev.n
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                pybobyqa.solve(
+                    obj, x0, bounds=(lb, ub), rhobeg=rhobeg, rhoend=1e-4,
+                    maxfun=300, objfun_has_noise=noisy,
+                )
+        except _BudgetDone:
+            break
+        except (_Stuck, Exception):
+            pass
+        if ev.n == before and ev.n < ev.budget:
+            ev.eval_one(ev.fn.sample_uniform(1, r)[0], force_record=True)
 
 
 # -------------------------------------------------------------------------------------- Direct Local Search
@@ -454,9 +590,12 @@ def _run_cma_numpy(ev: _Evaluator, key: str):
     chi_n = math.sqrt(d) * (1.0 - 1.0 / (4.0 * d) + 1.0 / (21.0 * d * d))
 
     restart_idx = 0
+    top_k = max(2, len(ev.pts) // 2)
+    top_x = ev.X_arr[np.argsort(ev.y_obs_arr)[:top_k]]
+    sigma_init = float(np.clip(np.mean(np.std(top_x, axis=0)), 0.12, 0.30))
     while ev.n < ev.budget:
         mean = ev.pts[int(np.argmin(ev.y_obs))].copy() if restart_idx == 0 else rng.uniform(0.15, 0.85, size=d)
-        sigma = 0.25 if restart_idx == 0 else 0.20
+        sigma = sigma_init if restart_idx == 0 else 0.20
         restart_idx += 1
         pc, ps = np.zeros(d), np.zeros(d)
         C = np.eye(d)
@@ -504,9 +643,12 @@ def _run_cma(ev: _Evaluator, key: str):
     d = ev.fn.dim
     rng = np.random.default_rng(seed_of("cma", key))
     restart_idx = 0
+    top_k = max(2, len(ev.pts) // 2)
+    top_x = ev.X_arr[np.argsort(ev.y_obs_arr)[:top_k]]
+    sigma_init = float(np.clip(np.mean(np.std(top_x, axis=0)), 0.12, 0.30))
     while ev.n < ev.budget:
         x0 = ev.pts[int(np.argmin(ev.y_obs))].copy() if restart_idx == 0 else rng.uniform(0.15, 0.85, size=d)
-        sigma0 = 0.25 if restart_idx == 0 else 0.20
+        sigma0 = sigma_init if restart_idx == 0 else 0.20
         restart_idx += 1
         opts = {
             "bounds": [0.0, 1.0],
@@ -852,15 +994,23 @@ def run_optimizer(
     ev = _Evaluator(fn, X0, budget, seed, snap_grid=snap_grid, dedup=True)
     try:
         if opt_name == "GP_UCB":
-            _run_gp(ev, key, warped=False, acq="ucb", fit_noise=False)
+            _run_gp(ev, key, warped="none", acq="ucb", fit_noise=False, hvarfner_prior=False, use_map_api=False)
         elif opt_name == "GP_WARP":
-            _run_gp(ev, key, warped=True, acq="ucb", fit_noise=False)
-        elif opt_name == "GP_EI":
-            _run_gp(ev, key, warped=True, acq="ei", fit_noise=False)
-        elif opt_name == "GP_NOISY":
-            _run_gp(ev, key, warped=True, acq="ei", fit_noise=True)
+            _run_gp(ev, key, warped="rank", acq="ucb", fit_noise=False, hvarfner_prior=False, use_map_api=False)
+        elif opt_name == "GP_LOGEI":
+            _run_gp(ev, key, warped="none", acq="log_ei", fit_noise=False, hvarfner_prior=True, use_map_api=True)
+        elif opt_name == "GP_LOGEI_FLAT":
+            _run_gp(ev, key, warped="none", acq="log_ei", fit_noise=False, hvarfner_prior=False, use_map_api=True)
+        elif opt_name == "GP_YJ_LOGEI":
+            _run_gp(ev, key, warped="yj", acq="log_ei", fit_noise=False, hvarfner_prior=True, use_map_api=True)
+        elif opt_name in ("GP_RANK_LOGEI", "GP_EI"):
+            _run_gp(ev, key, warped="rank", acq="log_ei", fit_noise=False, hvarfner_prior=True, use_map_api=True)
+        elif opt_name in ("GP_NOISY_LOGEI", "GP_NOISY"):
+            _run_gp(ev, key, warped="yj", acq="log_ei", fit_noise=True, hvarfner_prior=True, use_map_api=True)
         elif opt_name == "TURBO":
             _run_turbo(ev, key)
+        elif opt_name == "BOBYQA":
+            _run_bobyqa(ev, key)
         elif opt_name == "NM":
             _run_nm(ev, key)
         elif opt_name == "POWELL":

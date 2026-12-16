@@ -64,3 +64,48 @@ def test_split_sizes():
     assert sum(n_functions(f, "train", 3000) for f in FAMILIES if f != "gp") == n_functions("gp", "train", 3000)
     assert all(n_functions(f, s, 3000) == 0 for f in HELD_OUT for s in ("train", "val"))
     assert "fourier" in HELD_OUT and "fourier" not in FAMILIES_V3
+
+
+def test_gp_np_analytic_log_ei_and_map():
+    from datagen import gp_np
+
+    rng = np.random.default_rng(123)
+    X = rng.uniform(size=(14, 3))
+    y = -np.sum((X - 0.35) ** 2, axis=1)
+    gp = gp_np.GP(X, y, "m52", [0.3, 0.45, 0.25], 1.2, 1e-6)
+    Xs = rng.uniform(size=(8, 3))
+
+    # Joint posterior covariance matches predict() diagonal and is PSD
+    mu1, sd1 = gp.predict(Xs)
+    mu2, cov = gp.predict_cov(Xs)
+    assert np.allclose(mu1, mu2, atol=1e-12)
+    assert np.allclose(sd1 ** 2, np.maximum(np.diag(cov), 1e-12), atol=1e-12)
+    assert np.linalg.eigvalsh(cov).min() > -1e-10
+
+    # Analytic LogEI gradients across positive, near-zero, mid, and deep-tail (u < -20) regimes
+    eps = 1e-6
+    for best_f in (-5.0, float(y.max()), float(y.max()) + 3.0, float(y.max()) + 25.0):
+        _, dv = gp_np.log_ei(gp, Xs, best_f, grad=True)
+        fd = np.zeros_like(dv)
+        for j in range(3):
+            Xp = Xs.copy(); Xp[:, j] += eps
+            Xm = Xs.copy(); Xm[:, j] -= eps
+            fd[:, j] = (gp_np.log_ei(gp, Xp, best_f) - gp_np.log_ei(gp, Xm, best_f)) / (2.0 * eps)
+        rel = np.max(np.abs(dv - fd) / np.maximum(np.abs(fd), 1e-6))
+        assert rel < 1e-4, f"best_f={best_f}: max rel grad err {rel}"
+
+    # Propose LogEI returns finite point in [0, 1]^3
+    x_prop, v_prop = gp_np.propose_log_ei(gp, float(y.max()), restarts=4, raw=64, rng=rng)
+    assert x_prop.shape == (3,) and (x_prop >= 0).all() and (x_prop <= 1).all() and np.isfinite(v_prop)
+
+    # Yeo-Johnson transform: strictly order-reversing in y_min & preserves Gaussian curvature
+    y_g = rng.standard_normal(40)
+    z_g = gp_np.yeo_johnson_standardize(y_g)
+    assert np.corrcoef(-y_g, z_g)[0, 1] > 0.97
+    y_h = np.exp(rng.uniform(0, 15, size=40))
+    z_h = gp_np.yeo_johnson_standardize(y_h)
+    assert np.all(np.diff(z_h[np.argsort(y_h)]) <= 1e-9)
+
+    # Hvarfner MAP fit (clean & noisy)
+    ls, var, nv, ok = gp_np.fit_map(X, y, "m52", (0.02, 4.0), (0.05, 20.0), fit_noise=True, hvarfner_prior=True)
+    assert ok and ls.shape == (3,) and np.isfinite(ls).all() and var > 0 and nv > 0

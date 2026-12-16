@@ -4,11 +4,18 @@ import json
 import numpy as np
 import pytest
 
-from probe.analyze_probes import main as analyze_main
-from probe.landscapes import MIXED_FAMILIES, SYNTH_CONTINUOUS_FAMILIES, ProbeFunction
-from probe.optimizers import PROBE_D_OPTS, initial_design, run_optimizer
+from probe.analyze_probes import _compute_xseed_vbs_sbs, main as analyze_main
+from probe.landscapes import (
+    ELA_FEATURE_NAMES,
+    MIXED_FAMILIES,
+    PROCEDURAL_V2_FAMILIES,
+    SYNTH_CONTINUOUS_FAMILIES,
+    ProbeFunction,
+    extract_ela_features,
+)
+from probe.optimizers import PROBE_D_OPTS, PROBE_P5_OPTS, has_bobyqa, initial_design, run_optimizer
 from probe.plots import main as plots_main
-from probe.run_probe import main as run_probe_main, repair_shard
+from probe.run_probe import _evaluate_fn, check_required_deps, main as run_probe_main, repair_shard
 
 
 @pytest.mark.parametrize("fam", SYNTH_CONTINUOUS_FAMILIES)
@@ -32,9 +39,27 @@ def test_bbob_and_high_dim_rff():
         yc = fn.eval_clean(X)
         assert yc.shape == (8,) and np.isfinite(yc).all() and (yc >= 0.0).all()
 
+    # Verify the artificial 500-instance wrap is gone: i=0 (inst=1) and i=500 (inst=501) differ
+    f1 = ProbeFunction("bbob_f10", 0, dim=2)
+    f501 = ProbeFunction("bbob_f10", 500, dim=2)
+    assert f1.spec["inst"] == 1 and f501.spec["inst"] == 501
+    X_chk = np.array([[0.25, 0.75], [0.6, 0.3]])
+    assert not np.allclose(f1.eval_clean(X_chk), f501.eval_clean(X_chk))
+
     fn_rff = ProbeFunction("gp_rff", 200_003, dim=8)
     X8 = fn_rff.sample_uniform(10, np.random.default_rng(2))
     assert np.isfinite(fn_rff.eval_clean(X8)).all()
+
+
+@pytest.mark.parametrize("fam", PROCEDURAL_V2_FAMILIES)
+def test_procedural_v2_and_ela(fam):
+    rng = np.random.default_rng(7)
+    fn = ProbeFunction(fam, 200_010, dim=4)
+    X = fn.sample_uniform(24, rng)
+    yc = fn.eval_clean(X)
+    assert yc.shape == (24,) and np.isfinite(yc).all() and fn.lo < fn.hi and fn.iqr > 0
+    feats = extract_ela_features(X, yc)
+    assert len(feats) == len(ELA_FEATURE_NAMES) and all(np.isfinite(v) for v in feats)
 
 
 def test_noise_modes():
@@ -58,11 +83,18 @@ def test_mixed_landscapes(fam):
 
 @pytest.mark.parametrize(
     "opt",
-    ["GP_UCB", "GP_WARP", "GP_EI", "GP_NOISY", "TURBO", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "CQR", "RF_BO", "TPE", "REA", "RS"],
+    [
+        "GP_UCB", "GP_WARP", "GP_EI", "GP_LOGEI", "GP_LOGEI_FLAT", "GP_YJ_LOGEI",
+        "GP_RANK_LOGEI", "GP_NOISY", "GP_NOISY_LOGEI", "TURBO", "BOBYQA",
+        "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "CQR", "RF_BO", "TPE", "REA", "RS",
+    ],
 )
 def test_all_optimizers_continuous_and_deterministic(opt):
-    fn = ProbeFunction("rastrigin_rot", 200_006, dim=3, noise_mode="homoscedastic" if opt == "GP_NOISY" else "none",
-                       noise_sigma=0.05 if opt == "GP_NOISY" else 0.0)
+    if opt == "BOBYQA" and not has_bobyqa():
+        pytest.skip("Py-BOBYQA not installed")
+    noisy = opt in ("GP_NOISY", "GP_NOISY_LOGEI")
+    fn = ProbeFunction("rastrigin_rot", 200_006, dim=3, noise_mode="homoscedastic" if noisy else "none",
+                       noise_sigma=0.05 if noisy else 0.0)
     X0 = initial_design(fn, seed=0, snap_grid=True)
     X1, yo1, yc1, ms1 = run_optimizer(opt, fn, X0, budget=20, seed=0, snap_grid=True)
     X2, yo2, yc2, _ = run_optimizer(opt, fn, X0, budget=20, seed=0, snap_grid=True)
@@ -109,3 +141,136 @@ def test_end_to_end_smoke_and_analysis(tmp_path):
         assert (report_dir / fname).exists(), f"missing {fname}"
     plots = list((report_dir / "plots").glob("*.png"))
     assert len(plots) >= 4
+
+
+def test_end_to_end_probe_v2_p1_to_p6_smoke(tmp_path):
+    for p in ("P1", "P2", "P3", "P4", "P5", "P6"):
+        run_probe_main(["--probe", p, "--out", str(tmp_path), "--task", "0", "--n_tasks", "1", "--workers", "1", "--smoke"])
+    report_dir = tmp_path / "report"
+    analyze_main(["--in_dir", str(tmp_path), "--out_dir", str(report_dir)])
+    plots_main(["--report_dir", str(report_dir)])
+    assert (report_dir / "summary_report_v2.md").exists()
+    for fname in (
+        "dominance_P1_bbob24.csv",
+        "P1_gp_vs_local_metrics.csv",
+        "P1_subgroups.csv",
+        "generators_P2_dominance.csv",
+        "scaling_P3.csv",
+        "hvarfner_ablation_P3.csv",
+        "noise_P4.csv",
+        "portfolio_P5_vbs_sbs.csv",
+        "label_stability_P5.csv",
+        "rf_selector_baseline_P5.csv",
+        "cost_snap_P6.csv",
+    ):
+        assert (report_dir / fname).exists(), f"missing {fname}"
+    import pandas as pd
+
+    # Item 14: P1 main table has strictly 1 row per (dim, family) (gp is NOT split 4x)
+    p1_df = pd.read_csv(report_dir / "P1_gp_vs_local_metrics.csv")
+    assert len(p1_df) == len(p1_df.drop_duplicates(subset=["dim", "family"]))
+
+    # Item 1 & 12: P5 selector table scores closed-loop regret ONLY at t=n_init with consistent global_SBS
+    rf_df = pd.read_csv(report_dir / "rf_selector_baseline_P5.csv")
+    assert set(rf_df["stage"]) == {"t=n_init"}
+    for col in ("global_SBS_mean_lr", "portfolio_SBS_mean_lr", "xseed_VBS_mean_lr", "diag_bal_acc_t15"):
+        assert col in rf_df.columns
+
+    # Item 9: P2 coverage includes explicit leakage_warning column
+    cov_path = report_dir / "generators_P2_ela_coverage.csv"
+    if cov_path.exists():
+        cov_df = pd.read_csv(cov_path)
+        assert "leakage_warning" in cov_df.columns
+
+    plots = list((report_dir / "plots").glob("p*.png"))
+    assert len(plots) >= 4
+
+
+def test_p5_xseed_vbs_zero_winners_curse():
+    """Item 2: 4 identical optimizers + pure Gaussian noise (sd=0.3) must yield ~0 cross-seed VBS gain."""
+    import pandas as pd
+
+    rng = np.random.default_rng(42)
+    n_fn = 400
+    fids = [f"f-{i}" for i in range(n_fn)]
+    opts = ["O1", "O2", "O3", "O4"]
+    P_sel = pd.DataFrame(rng.normal(0.0, 0.3 / np.sqrt(3), size=(n_fn, 4)), index=fids, columns=opts)
+    P_eval = pd.DataFrame(rng.normal(0.0, 0.3 / np.sqrt(3), size=(n_fn, 4)), index=fids, columns=opts)
+    res = _compute_xseed_vbs_sbs(P_sel, P_eval, "null_test", max_k=4)
+    row4 = res[res["K"] == 4].iloc[0]
+    assert abs(row4["VBS_gain_over_SBS"]) < 0.03, f"Winner's curse leaked into xseed VBS: {row4['VBS_gain_over_SBS']}"
+    # Confirm naive in-sample VBS would indeed have shown a large positive fake gain
+    assert row4["insample_VBS_mean_lr"] < -0.10
+
+
+def test_noisy_scoring_and_tie_safe_mismatch():
+    """Item 3: noisy scoring uses observed incumbent rec_clean, and clean ties give 0 incumbent_mismatch."""
+    fn_noisy = ProbeFunction("valley_gen", 300_200, dim=2, noise_mode="homoscedastic", noise_sigma=0.10)
+    lines_n = _evaluate_fn(fn_noisy, {"job_id": "j", "probe": "P4", "budget": 30, "snap_grid": True, "seeds": 2, "opts": ["GP_NOISY_LOGEI"]})
+    recs_n = [json.loads(l) for l in lines_n]
+    assert all(r["mean_lr"] >= r["oracle_mean_lr"] - 1e-5 for r in recs_n)
+
+    # Clean tree_surrogate has many ties -> tie-safe incumbent_mismatch must be exactly 0.0
+    fn_tree = ProbeFunction("tree_surrogate", 300_201, dim=2, noise_mode="none", noise_sigma=0.0)
+    lines_t = _evaluate_fn(fn_tree, {"job_id": "j2", "probe": "P4", "budget": 30, "snap_grid": True, "seeds": 2, "opts": ["RS"]})
+    recs_t = [json.loads(l) for l in lines_t]
+    assert all(r["incumbent_mismatch"] == 0.0 for r in recs_t)
+
+
+def test_gp_output_warp_no_flat_minimum():
+    """Item 4: unclipped gp_output_warp has no flat minimum plateau in 4D."""
+    from scipy.stats import qmc
+
+    pts = qmc.Sobol(4, scramble=True, seed=np.random.default_rng(0)).random_base2(11)  # 2048 pts
+    for i in range(25):
+        fn = ProbeFunction("gp_output_warp", 300_300 + i, dim=4)
+        vals = fn.eval_clean(pts)
+        tie_frac = float(np.mean(vals <= vals.min() + 1e-12 * max(fn.iqr, 1e-9)))
+        assert tie_frac < 0.002, f"Flat minimum plateau detected on gp_output_warp-{i}: {tie_frac}"
+
+
+def test_turbo_restarts_away_from_collapsed_center():
+    """Item 5: after TR collapse, TuRBO discards collapsed points and explores outside old center."""
+    # Constant-except-tiny-dip function forces rapid TR collapse in 2D within 60 evals
+    fn = ProbeFunction("step_quantized", 300_400, dim=2)
+    X0 = initial_design(fn, seed=0)
+    X, _, _, _ = run_optimizer("TURBO", fn, X0, budget=75, seed=0)
+    # Points in the second half should span a broad region rather than staying locked within 0.02 of one point
+    spread_late = float(np.max(np.linalg.norm(X[35:] - X[35], axis=1)))
+    assert spread_late > 0.10, f"TuRBO stayed trapped after restart: spread_late={spread_late}"
+
+
+def test_step_and_tree_tight_lo_4d():
+    """Item 6: step_quantized (exact lo=0) and polished tree_surrogate have ~0% below_lo under POWELL in 4D."""
+    for i in range(15):
+        fn_s = ProbeFunction("step_quantized", 300_500 + i, dim=4)
+        _, _, yc_s, _ = run_optimizer("POWELL", fn_s, initial_design(fn_s, 0), budget=40, seed=0)
+        assert float(yc_s.min()) >= fn_s.lo - 1e-12
+
+    below_tree = 0
+    for i in range(15):
+        fn_t = ProbeFunction("tree_surrogate", 300_500 + i, dim=4)
+        _, _, yc_t, _ = run_optimizer("POWELL", fn_t, initial_design(fn_t, 0), budget=40, seed=0)
+        if float(yc_t.min()) < fn_t.lo - 1e-12:
+            below_tree += 1
+    assert below_tree <= 1, f"tree_surrogate 4D POWELL below_lo too high: {below_tree}/15"
+
+
+def test_local_min_frac_and_p5_opts_and_strict_deps(monkeypatch):
+    """Items 10, 11, 15: local_min_frac separates unimodal vs multimodal, P5 includes all opts, strict_deps fails loudly."""
+    pytest.importorskip("ioh")
+    from scipy.stats import qmc
+
+    pts = qmc.Sobol(2, scramble=True, seed=np.random.default_rng(1)).random_base2(8)
+    idx_lm = ELA_FEATURE_NAMES.index("local_min_frac")
+    lm_f01 = np.mean([extract_ela_features(pts, ProbeFunction("bbob_f01", i, dim=2).eval_clean(pts))[idx_lm] for i in range(6)])
+    lm_f15 = np.mean([extract_ela_features(pts, ProbeFunction("bbob_f15", i, dim=2).eval_clean(pts))[idx_lm] for i in range(6)])
+    assert lm_f01 < 0.08 and lm_f15 > 1.8 * lm_f01, (lm_f01, lm_f15)
+
+    # Item 11: P5 does not prematurely exclude GP_RANK_LOGEI, CMA, or DE
+    assert {"GP_RANK_LOGEI", "CMA", "DE"}.issubset(set(PROBE_P5_OPTS))
+
+    # Item 15: strict_deps raises RuntimeError if any required backend is missing/fallback
+    monkeypatch.setattr("probe.run_probe.get_backend_info", lambda: {"ioh": "missing", "bobyqa": "missing", "cma": "numpy_fallback", "tpe": "numpy_fallback"})
+    with pytest.raises(RuntimeError):
+        check_required_deps("P1", strict=True)
