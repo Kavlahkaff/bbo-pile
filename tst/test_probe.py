@@ -13,7 +13,10 @@ from probe.landscapes import (
     ProbeFunction,
     extract_ela_features,
 )
-from probe.optimizers import PROBE_D_OPTS, PROBE_P5_OPTS, has_bobyqa, initial_design, run_optimizer
+from probe.optimizers import (
+    PROBE_D_OPTS, PROBE_P2_OPTS, PROBE_P3_OPTS, PROBE_P4_OPTS, PROBE_P5_OPTS, PROBE_P6_OPTS,
+    has_bobyqa, initial_design, run_optimizer,
+)
 from probe.plots import main as plots_main
 from probe.run_probe import _evaluate_fn, check_required_deps, main as run_probe_main, repair_shard
 
@@ -277,3 +280,41 @@ def test_local_min_frac_and_p5_opts_and_strict_deps(monkeypatch):
     monkeypatch.setattr("probe.run_probe.get_backend_info", lambda: {"ioh": "missing", "bobyqa": "missing", "cma": "numpy_fallback", "tpe": "numpy_fallback"})
     with pytest.raises(RuntimeError):
         check_required_deps("P1", strict=True)
+
+
+def test_probe_portfolios_cover_p5_candidates():
+    """Whatever P5 selects must also have generator (P2), scaling (P3), noise (P4) and snapping / cost (P6) data."""
+    cand = set(PROBE_P5_OPTS) - {"RS"}
+    for name, opts in (("P2", PROBE_P2_OPTS), ("P3", PROBE_P3_OPTS), ("P4", PROBE_P4_OPTS), ("P6", PROBE_P6_OPTS)):
+        assert cand <= set(opts), f"{name} lacks {sorted(cand - set(opts))}"
+        assert len(opts) == len(set(opts))
+
+
+@pytest.mark.parametrize("fam", ["gp_rff", "gp_additive", "gp_nonstat"])
+def test_gp_family_lo_is_tight_4d(fam):
+    """An independent local search from fresh points must not get more than 2% of the range below lo."""
+    from scipy.optimize import minimize
+    from scipy.stats import qmc
+
+    for i in range(6):
+        fn = ProbeFunction(fam, 310_000 + i, dim=4)
+        pts = qmc.Sobol(4, scramble=True, seed=np.random.default_rng(99)).random_base2(14)
+        vals = fn.eval_clean(pts)
+        best = min(
+            minimize(lambda x: float(fn.eval_clean(x[None])[0]), pts[k], method="L-BFGS-B", bounds=[(0.0, 1.0)] * 4).fun
+            for k in np.argsort(vals)[:20]
+        )
+        assert fn.lo - best <= 0.02 * (fn.hi - fn.lo), (fam, i, fn.lo, best)
+
+
+def test_records_allow_regret_recomputation():
+    """mean_lr / final_lr must follow exactly from the stored raw steps, with and without noise."""
+    for sigma in (0.0, 0.10):
+        fn = ProbeFunction("valley_gen", 300_210, dim=2, noise_mode="homoscedastic" if sigma else "none", noise_sigma=sigma)
+        job = {"job_id": "j", "probe": "P4", "budget": 30, "snap_grid": True, "seeds": 2, "opts": ["NM", "RS"]}
+        for r in map(json.loads, _evaluate_fn(fn, job)):
+            t, v = np.array([s[0] for s in r["rec_steps"]]), np.array([s[1] for s in r["rec_steps"]])
+            full = v[np.searchsorted(t, np.arange(30), side="right") - 1]
+            lr = np.log10(np.maximum((full - r["lo"]) / (r["hi"] - r["lo"]), 0.0) + 1e-8)
+            assert abs(lr.mean() - r["mean_lr"]) < 1e-4 and abs(lr[-1] - r["final_lr"]) < 1e-4
+            assert r["below_lo"] == (r["y_clean_min"] < r["lo"] - 1e-12)

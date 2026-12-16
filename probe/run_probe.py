@@ -74,7 +74,7 @@ def check_required_deps(probe: str, strict: bool = False) -> dict[str, str]:
     info = get_backend_info()
     needed_bbob = probe in ("A", "B", "C", "snap", "P1", "P2", "P3", "P4", "P6")
     needed_bobyqa = probe in ("P1", "P2", "P3", "P4", "P5", "P6")
-    needed_cma = probe in ("A", "B", "C", "D", "snap", "P1", "P4", "P5", "P6")
+    needed_cma = probe in ("A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6")
     needed_tpe = probe in ("A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6")
 
     missing: list[str] = []
@@ -434,6 +434,12 @@ def _evaluate_fn(fn: ProbeFunction, job: dict[str, Any]) -> list[str]:
                 "oracle_final_lr": round(float(lr_oracle[-1]), 5),
                 "repeat_rate": round(rep, 4),
                 "below_lo": below_lo,
+                # Raw values, so regret can be recomputed if lo / hi ever turn out wrong: rec_steps lists (t, clean value
+                # of the recommended point) at every change, i.e. mean_lr / final_lr follow from it with any lo / hi
+                "lo": float(fn.lo),
+                "hi": float(fn.hi),
+                "y_clean_min": float(y_clean.min()),
+                "rec_steps": [[t, float(rec_clean[t])] for t in range(len(rec_clean)) if t == 0 or rec_clean[t] != rec_clean[t - 1]],
                 "incumbent_mismatch": round(inc_mismatch, 4),
                 "elapsed_ms": round(elapsed_ms, 2),
                 "approx_tokens": approx_tokens,

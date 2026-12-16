@@ -146,34 +146,56 @@ def _eval_rff(X: np.ndarray, omega: np.ndarray, phase: np.ndarray, weights: np.n
     return np.cos(X @ omega.T + phase[None, :]) @ weights
 
 
-def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, n_sobol: int = 4096, n_polish: int = 10):
-    """Estimate (lo, hi, iqr) on [0,1]^dim using scrambled Sobol + quick L-BFGS-B polish for lo."""
+def _estimate_bounds_continuous(fn_eval, dim: int, seed: int, extra_starts: Optional[np.ndarray] = None):
+    """Estimate (lo, hi, iqr) on [0,1]^dim: dense scrambled Sobol -> batched shrinking local search -> L-BFGS-B polish.
+
+    lo must be tight: an optimizer that beats it is clipped to the 1e-8 regret floor, which favours the strongest ones.
+    The gradient-free stage matters because rough kernels (Matern-1/2) defeat finite-difference L-BFGS-B.
+    extra_starts: known candidate basins (k x dim), e.g. a narrow funnel centre that Sobol points can miss.
+    """
     rng = np.random.default_rng(seed)
-    n_eff = max(n_sobol, 8192 if dim >= 6 else 4096)
-    m = int(math.ceil(math.log2(max(n_eff, 64))))
+    m, n_starts, n_rounds = (15, 128, 25) if dim <= 3 else (16, 256, 30)
+    n_batch, n_polish = 32, 10
+
+    def ev(P):  # chunked: 2^16 points x 512 features at once would need ~1 GB per worker
+        return np.concatenate([np.asarray(fn_eval(P[k : k + 8192]), float) for k in range(0, len(P), 8192)])
+
     pts = qmc.Sobol(dim, scramble=True, seed=rng).random_base2(m)
-    vals = np.asarray(fn_eval(pts), float)
-    lo = float(vals.min())
+    vals = ev(pts)
     hi = float(np.median(vals))
     q75, q25 = np.percentile(vals, [75.0, 25.0])
     iqr = float(max(q75 - q25, 1e-9))
-    # Polish top-k Sobol points locally so lo is tight even in higher dimensions
-    if n_polish > 0:
-        best_idx = np.argsort(vals)[:n_polish]
-        bounds = [(0.0, 1.0)] * dim
-        for idx in best_idx:
-            try:
-                res = minimize(
-                    lambda x: float(fn_eval(np.asarray(x, float)[None])[0]),
-                    pts[idx],
-                    method="L-BFGS-B",
-                    bounds=bounds,
-                    options={"maxiter": 60},
-                )
-                if np.isfinite(res.fun) and res.fun < lo:
-                    lo = float(res.fun)
-            except Exception:
-                pass
+
+    top = np.argsort(vals)[:n_starts]
+    cur, cur_v = pts[top].copy(), vals[top].copy()
+    if extra_starts is not None:
+        ex = np.clip(np.atleast_2d(np.asarray(extra_starts, float)), 0.0, 1.0)
+        cur, cur_v = np.vstack([ex, cur]), np.concatenate([ev(ex), cur_v])
+    # Every start proposes n_batch Gaussian steps per round; its step size halves whenever none of them improves
+    sigma = np.full(len(cur), 2.0 ** (-m / dim))
+    rows = np.arange(len(cur))
+    for _ in range(n_rounds):
+        shape = (len(cur), n_batch, dim)
+        step = rng.standard_normal(shape) * (rng.random(shape) < max(0.5, 1.0 / dim))
+        cand = np.clip(cur[:, None, :] + sigma[:, None, None] * step, 0.0, 1.0)
+        cv = ev(cand.reshape(-1, dim)).reshape(len(cur), n_batch)
+        j = np.argmin(cv, axis=1)
+        better = cv[rows, j] < cur_v
+        cur[better] = cand[rows, j][better]
+        cur_v[better] = cv[rows, j][better]
+        sigma = np.where(better, sigma, 0.5 * sigma)
+
+    lo = float(min(vals.min(), cur_v.min()))
+    for idx in np.argsort(cur_v)[:n_polish]:
+        try:
+            res = minimize(
+                lambda x: float(fn_eval(np.asarray(x, float)[None])[0]),
+                cur[idx], method="L-BFGS-B", bounds=[(0.0, 1.0)] * dim, options={"maxiter": 60},
+            )
+            if np.isfinite(res.fun) and res.fun < lo:
+                lo = float(res.fun)
+        except Exception:
+            pass
     if hi <= lo + 1e-12:
         hi = float(max(vals.max(), lo + 1.0))
     return lo, hi, iqr
@@ -498,7 +520,8 @@ class ProbeFunction:
                 self.spec["group"] = f"outwarp_{mode}"
                 self.spec["alpha"] = alpha
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i),
+                extra_starts=self._funnel[0] if fam == "gp_nonstat" else None,
             )
             return
 
@@ -527,7 +550,7 @@ class ProbeFunction:
             self._mlp = (act, R_in, scales * freq_scale, layers, W_out, bowl_c, bowl_w, out_pow)
             self.spec = {"group": f"mlp_{act}", "act": act, "cond": cond, "bowl_w": bowl_w, "out_pow": out_pow}
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i)
             )
             return
 
@@ -548,7 +571,7 @@ class ProbeFunction:
             self._sym = (atoms, comb, out_exp)
             self.spec = {"group": f"sym_{comb}", "comb": comb, "out_exp": out_exp}
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=10
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i)
             )
             return
 
@@ -659,7 +682,7 @@ class ProbeFunction:
             self._add_parts = parts
             self.spec = {"group": "additive", "weights": w.tolist()}
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=6
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i)
             )
             return
 
@@ -671,7 +694,7 @@ class ProbeFunction:
             self._fourier = (freq, phase, amp)
             self.spec = {"group": "fourier"}
             self.lo, self.hi, self.iqr = _estimate_bounds_continuous(
-                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i), n_sobol=4096, n_polish=6
+                self.eval_clean, d, seed_of(f"{fam}-d{d}-bnd", i)
             )
             return
 

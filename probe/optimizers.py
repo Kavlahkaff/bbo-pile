@@ -62,17 +62,18 @@ PROBE_P1_OPTS = [
     "BOBYQA", "NM", "POWELL", "LBFGS_FD",
     "CMA", "DE", "RF_BO", "TPE", "RS",
 ]
+# P2, P3, P4 and P6 must cover every P5 candidate (P6 needs no RS), so whatever P5 picks also has scaling / noise / cost data
 PROBE_P2_OPTS = [
     "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "GP_UCB", "TURBO",
-    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "RF_BO", "TPE", "RS",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE", "RS",
 ]
 PROBE_P3_OPTS = [
-    "GP_LOGEI", "GP_YJ_LOGEI", "GP_LOGEI_FLAT", "TURBO",
-    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "RF_BO", "TPE", "RS",
+    "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "GP_LOGEI_FLAT", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE", "RS",
 ]
 PROBE_P4_OPTS = [
-    "GP_NOISY_LOGEI", "GP_YJ_LOGEI", "GP_UCB", "TURBO",
-    "BOBYQA", "NM", "POWELL", "CMA", "TPE", "RF_BO", "RS",
+    "GP_NOISY_LOGEI", "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "GP_UCB", "TURBO",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE", "RS",
 ]
 PROBE_P5_OPTS = [
     "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "TURBO",
@@ -80,7 +81,7 @@ PROBE_P5_OPTS = [
 ]
 PROBE_P6_OPTS = [
     "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "TURBO",
-    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "RF_BO", "TPE",
+    "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE",
 ]
 
 
