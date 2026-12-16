@@ -36,8 +36,10 @@ for p in $PROBES; do
       P2)   n_tasks=8;  wall="00:45:00" ;;
       P3)   n_tasks=16; wall="01:30:00" ;;
       P4)   n_tasks=16; wall="01:00:00" ;;
-      P5)   n_tasks=16; wall="01:30:00" ;;
-      P6)   n_tasks=8;  wall="00:45:00" ;;
+      P5)     n_tasks=16; wall="01:30:00" ;;
+      P6)     n_tasks=8;  wall="00:45:00" ;;
+      P7_gen) n_tasks=16; wall="00:45:00" ;;
+      P7_bal) n_tasks=16; wall="00:45:00" ;;
       *) echo "unknown probe $p" >&2; exit 1 ;;
     esac
   fi

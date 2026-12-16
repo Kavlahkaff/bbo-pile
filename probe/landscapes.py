@@ -38,6 +38,7 @@ SYNTH_CONTINUOUS_FAMILIES = [
     "gp", "gp_circ_med", "gp_rff", "gp_rff_512", "rosen", "sector", "powers", "ellipsoid", "fourier",
     "gp_exp", "gp_nonstat", "gp_additive", "gp_input_warp", "gp_output_warp",
     "mlp_prior", "symbolic_comp", "valley_gen", "multibasin_gen", "periodic_gen", "step_quantized",
+    "curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen",
     "rastrigin_rot", "ackley_rot", "schaffer_f7_rot", "gallagher_param", "linear_slope",
     "tree_surrogate", "active_subspace", "corner_logscale",
 ]
@@ -54,11 +55,31 @@ PROCEDURAL_V2_FAMILIES = [
     "mlp_prior",
     "symbolic_comp",
     "valley_gen",
+    "curved_tube_gen",
+    "aniso_smooth_basin_gen",
+    "polyhedral_ridge_gen",
+    "asym_cusp_funnel_gen",
     "multibasin_gen",
     "periodic_gen",
     "tree_surrogate",
     "step_quantized",
     "corner_logscale",
+]
+
+# Probe P7 (targeted validation of 4 new BOBYQA/NM generators + high-d GP lengthscale fix + rebalanced Stage-1 pool)
+PROBE_P7_GEN_FAMILIES = [
+    "curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen",
+    "valley_gen", "corner_logscale",
+    "gp_rff", "gp_output_warp", "mlp_prior", "multibasin_gen", "periodic_gen", "symbolic_comp",
+]
+PROBE_P7_BAL_FAMILIES = [
+    # 8 GP / TuRBO-leaning procedural families (gp_input_warp dropped per P3)
+    "gp_rff", "gp_output_warp", "gp_nonstat", "gp_additive",
+    "mlp_prior", "multibasin_gen", "periodic_gen", "symbolic_comp",
+    # 6 Local-search-leaning (BOBYQA / NM) procedural families
+    "curved_tube_gen", "aniso_smooth_basin_gen",
+    "polyhedral_ridge_gen", "asym_cusp_funnel_gen",
+    "valley_gen", "corner_logscale",
 ]
 
 PROBE_P1_FAMILIES = BBOB_FAMILIES + ["gp", "rosen", "sector", "powers", "ellipsoid", "fourier"]
@@ -426,7 +447,11 @@ class ProbeFunction:
             return "hpo_like_cont"
         if family in ("gp", "rosen", "sector", "powers", "ellipsoid", "fourier"):
             return "v4_core"
-        if family in ("mlp_prior", "symbolic_comp", "gp_input_warp", "gp_output_warp", "valley_gen", "multibasin_gen", "periodic_gen"):
+        if family in (
+            "mlp_prior", "symbolic_comp", "gp_input_warp", "gp_output_warp",
+            "valley_gen", "multibasin_gen", "periodic_gen",
+            "curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen",
+        ):
             return "proc_v2"
         return "bbo_synth"
 
@@ -486,8 +511,12 @@ class ProbeFunction:
         if fam in ("gp", "gp_circ_med", "gp_rff", "gp_rff_512", "gp_exp", "gp_nonstat", "gp_input_warp", "gp_output_warp"):
             kind = KINDS[i % 4]
             scale_d = math.sqrt(d / 2.0)
-            # Match 2D Base2DFunction LS_RANGE=(0.05, 0.50) identically at d=2
-            ls = np.exp(rng.uniform(math.log(0.05 * scale_d), math.log(0.50 * scale_d), size=d))
+            # Match 2D Base2DFunction LS_RANGE=(0.05, 0.50) identically at d=2;
+            # raise the lengthscale floor for d >= 4 (P3 fix: prevents near-white-noise high-D GP landscapes)
+            if d <= 2:
+                ls = np.exp(rng.uniform(math.log(0.05), math.log(0.50), size=d))
+            else:
+                ls = np.exp(rng.uniform(math.log(0.10 * math.sqrt(d)), math.log(0.45 * math.sqrt(d)), size=d))
             var = float(np.exp(rng.uniform(math.log(0.25), math.log(4.0))))
             n_feat = 512 if fam in ("gp_rff_512", "gp_input_warp", "gp_output_warp") else 256
             omega, phase, weights = _sample_rff_params(kind, ls, var, d, rng, n_feat=n_feat)
@@ -601,6 +630,117 @@ class ProbeFunction:
                 "group": f"valley_{cond_bin}", "cond": cond, "curv": curv,
                 "asym": asym, "warp_amp": warp_amp, "p_exp": p_exp,
             }
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "curved_tube_gen":
+            # Smooth C^inf rotated curved ill-conditioned manifold (BOBYQA specialist; zero BBOB formula cloning).
+            # Uses trig + tanh shear along z_0 with tube/slab stiffness spectrum in [3e3, 1e6]; exact lo = 0 at c.
+            R_ct = _haar_rotation(d, rng)
+            c_ct = rng.uniform(0.15, 0.85, size=d)
+            if rng.uniform() < 0.10:
+                c_ct[int(rng.integers(0, d))] = float(rng.choice([0.05, 0.95]))
+            cond = float(np.exp(rng.uniform(math.log(3e3), math.log(1e6))))
+            if i % 2 == 0:
+                # Tube mode: 1 soft longitudinal direction, d-1 stiff transverse walls
+                lam = np.empty(d, dtype=float)
+                lam[0] = 1.0
+                lam[1:] = cond * np.exp(rng.uniform(-1.0, 0.0, size=d - 1))
+                mode = "tube"
+            else:
+                # Graded curved basin: log-spaced spectrum up to cond
+                lam = np.exp(np.linspace(0.0, math.log(cond), d))
+                mode = "graded"
+            a_s = rng.uniform(-0.40, 0.40, size=max(d - 1, 1))
+            w_s = rng.uniform(2.5, 6.5, size=max(d - 1, 1))
+            b_s = rng.uniform(-0.30, 0.30, size=max(d - 1, 1))
+            g_s = rng.uniform(1.5, 4.5, size=max(d - 1, 1))
+            self._curved_tube = (R_ct, c_ct, lam, a_s, w_s, b_s, g_s)
+            self.spec = {"group": f"ctube_{mode}", "cond": cond, "mode": mode}
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "aniso_smooth_basin_gen":
+            # Smoothly radius-twisted spiral anisotropic basin (BOBYQA specialist; zero BBOB formula cloning).
+            # Applies a smooth radius-dependent Givens twist G(theta(r)) on coordinate pairs after Haar rotation R,
+            # preserving an exact C^inf rotated high-conditioning Hessian (cond in [1e4, 1e6]) around c while
+            # smoothly rotating principal axes by up to ~120 deg away from c (defeating axis-aligned ARD GP & TuRBO).
+            R_ab = _haar_rotation(d, rng)
+            c_ab = rng.uniform(0.15, 0.85, size=d)
+            cond = float(np.exp(rng.uniform(math.log(1e4), math.log(1e6))))
+            if i % 2 == 0:
+                # Stiff-slab / discus-like spectrum (1 or 2 ultra-stiff rotated modes)
+                lam = np.ones(d, dtype=float)
+                n_stiff = 1 if d <= 2 else int(rng.integers(1, max(2, d // 2 + 1)))
+                lam[:n_stiff] = cond * np.exp(rng.uniform(-0.7, 0.0, size=n_stiff))
+                mode = "twist_slab"
+            else:
+                lam = np.exp(np.linspace(0.0, math.log(cond), d))
+                mode = "twist_graded"
+            n_pairs = d // 2
+            twist_amp = rng.uniform(0.9, 2.2, size=n_pairs) * rng.choice([-1.0, 1.0], size=n_pairs)
+            twist_rate = rng.uniform(1.8, 4.5, size=n_pairs)
+            self._aniso_basin = (R_ab, c_ab, lam, twist_amp, twist_rate)
+            self.spec = {"group": f"abasin_{mode}", "cond": cond, "mode": mode}
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "polyhedral_ridge_gen":
+            # Non-smooth C^0 piecewise-max polyhedral / tropical funnel with sharp facet creases (NM specialist).
+            R_pr = _haar_rotation(d, rng)
+            c_pr = rng.uniform(0.10, 0.90, size=d)
+            if rng.uniform() < 0.15:
+                c_pr[int(rng.integers(0, d))] = float(rng.choice([0.02, 0.98]))
+            cond = float(np.exp(rng.uniform(math.log(1e2), math.log(1e4))))
+            w_pr = np.exp(np.linspace(0.0, math.log(cond), d))
+            # +-e_j (2d) guarantees unique global minimum at c; add d+2 tilted random normals for sharp creases
+            n_extra = d + 2
+            V_rand = rng.standard_normal((n_extra, d))
+            V_rand /= np.maximum(np.linalg.norm(V_rand, axis=1, keepdims=True), 1e-9)
+            V = np.vstack([np.eye(d), -np.eye(d), V_rand])
+            slopes = np.exp(rng.uniform(0.0, math.log(80.0), size=len(V)))
+            alphas = rng.uniform(0.55, 0.95, size=len(V))
+            eta = float(rng.uniform(0.05, 0.20))
+            p_lp = float(rng.uniform(0.50, 0.85))
+            self._poly_ridge = (R_pr, c_pr, w_pr, V, slopes, alphas, eta, p_lp)
+            self.spec = {"group": "poly_ridge", "cond": cond, "p_lp": p_lp}
+            self.lo = 0.0
+            vals = self.eval_clean(rng.uniform(size=(4096, d)))
+            self.hi = float(max(np.median(vals), 1e-9))
+            q75, q25 = np.percentile(vals, [75.0, 25.0])
+            self.iqr = float(max(q75 - q25, 1e-9))
+            return
+
+        if fam == "asym_cusp_funnel_gen":
+            # Rotated non-smooth V-fold channel + extreme per-axis orthant cliffs + sub-quadratic cusp norm (NM specialist).
+            R_ac = _haar_rotation(d, rng)
+            c_ac = rng.uniform(0.08, 0.92, size=d)
+            if rng.uniform() < 0.20:
+                n_bnd = int(rng.integers(1, min(d, 2) + 1))
+                for bj in rng.choice(d, size=n_bnd, replace=False):
+                    c_ac[int(bj)] = float(rng.choice([0.0, 1.0]))
+            cond = float(np.exp(rng.uniform(math.log(20.0), math.log(5e3))))
+            w_ac = np.exp(np.linspace(0.0, math.log(cond), d))
+            # Non-smooth V-fold coupling along |z_0| with guaranteed non-trivial fold magnitude
+            beta_f = rng.uniform(0.50, 1.5, size=max(d - 1, 1)) * rng.choice([-1.0, 1.0], size=max(d - 1, 1))
+            cliffs = np.exp(rng.uniform(math.log(25.0), math.log(250.0), size=d))
+            cliff_signs = rng.choice([-1.0, 1.0], size=d)
+            p_vec = rng.uniform(0.65, 1.15, size=d)
+            q_out = float(rng.uniform(0.50, 0.75))
+            self._asym_cusp = (R_ac, c_ac, w_ac, beta_f, cliffs, cliff_signs, p_vec, q_out)
+            self.spec = {"group": "asym_cusp", "cond": cond, "q_out": q_out}
             self.lo = 0.0
             vals = self.eval_clean(rng.uniform(size=(4096, d)))
             self.hi = float(max(np.median(vals), 1e-9))
@@ -1027,6 +1167,41 @@ class ProbeFunction:
                 Zc[:, 1:] = Z[:, 1:] - curv * (Z[:, :-1] ** 2)
                 Z = Zc
             return np.sum(weights_v[None, :] * (np.abs(Z) ** p_exp), axis=1)
+        if fam == "curved_tube_gen":
+            R_ct, c_ct, lam, a_s, w_s, b_s, g_s = self._curved_tube
+            Z = (X - c_ct[None, :]) @ R_ct.T
+            U = Z.copy()
+            if self.dim >= 2:
+                z0 = Z[:, 0:1]
+                U[:, 1:] = Z[:, 1:] - a_s[None, :] * np.sin(w_s[None, :] * z0) - b_s[None, :] * np.tanh(g_s[None, :] * z0)
+            return np.sum(lam[None, :] * (U ** 2), axis=1)
+        if fam == "aniso_smooth_basin_gen":
+            R_ab, c_ab, lam, twist_amp, twist_rate = self._aniso_basin
+            Z = (X - c_ab[None, :]) @ R_ab.T
+            r = np.linalg.norm(Z, axis=1)
+            U = Z.copy()
+            for p_idx in range(len(twist_amp)):
+                j0, j1 = 2 * p_idx, 2 * p_idx + 1
+                th = twist_amp[p_idx] * np.tanh(twist_rate[p_idx] * (r ** 2))
+                ct, st = np.cos(th), np.sin(th)
+                z0, z1 = Z[:, j0], Z[:, j1]
+                U[:, j0] = ct * z0 - st * z1
+                U[:, j1] = st * z0 + ct * z1
+            return np.sum(lam[None, :] * (U ** 2), axis=1)
+        if fam == "polyhedral_ridge_gen":
+            R_pr, c_pr, w_pr, V, slopes, alphas, eta, p_lp = self._poly_ridge
+            Z = (X - c_pr[None, :]) @ R_pr.T
+            ZW = Z * w_pr[None, :]
+            proj = np.maximum(ZW @ V.T, 0.0) * slopes[None, :]
+            return np.max(proj ** alphas[None, :], axis=1) + eta * np.sum((w_pr[None, :] * np.abs(Z)) ** p_lp, axis=1)
+        if fam == "asym_cusp_funnel_gen":
+            R_ac, c_ac, w_ac, beta_f, cliffs, cliff_signs, p_vec, q_out = self._asym_cusp
+            Z = (X - c_ac[None, :]) @ R_ac.T
+            U = Z.copy()
+            if self.dim >= 2:
+                U[:, 1:] = Z[:, 1:] - beta_f[None, :] * np.abs(Z[:, 0:1])
+            A = np.where((U * cliff_signs[None, :]) > 0.0, cliffs[None, :], 1.0)
+            return np.sum(w_ac[None, :] * (np.abs(A * U) ** p_vec[None, :]), axis=1) ** q_out
         if fam == "multibasin_gen":
             centers, heights, rotations, conds, widths, gamma = self._multibasin
             best = np.full(len(X), np.inf)

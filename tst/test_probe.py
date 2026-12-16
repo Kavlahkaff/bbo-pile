@@ -88,12 +88,12 @@ def test_mixed_landscapes(fam):
     "opt",
     [
         "GP_UCB", "GP_WARP", "GP_EI", "GP_LOGEI", "GP_LOGEI_FLAT", "GP_YJ_LOGEI",
-        "GP_RANK_LOGEI", "GP_NOISY", "GP_NOISY_LOGEI", "TURBO", "BOBYQA",
+        "GP_RANK_LOGEI", "GP_NOISY", "GP_NOISY_LOGEI", "TURBO", "BOBYQA", "BOBYQA_1E4",
         "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "CQR", "RF_BO", "TPE", "REA", "RS",
     ],
 )
 def test_all_optimizers_continuous_and_deterministic(opt):
-    if opt == "BOBYQA" and not has_bobyqa():
+    if opt in ("BOBYQA", "BOBYQA_1E4") and not has_bobyqa():
         pytest.skip("Py-BOBYQA not installed")
     noisy = opt in ("GP_NOISY", "GP_NOISY_LOGEI")
     fn = ProbeFunction("rastrigin_rot", 200_006, dim=3, noise_mode="homoscedastic" if noisy else "none",
@@ -318,3 +318,45 @@ def test_records_allow_regret_recomputation():
             lr = np.log10(np.maximum((full - r["lo"]) / (r["hi"] - r["lo"]), 0.0) + 1e-8)
             assert abs(lr.mean() - r["mean_lr"]) < 1e-4 and abs(lr[-1] - r["final_lr"]) < 1e-4
             assert r["below_lo"] == (r["y_clean_min"] < r["lo"] - 1e-12)
+
+
+@pytest.mark.parametrize(
+    "fam",
+    ["curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen"],
+)
+def test_p7_new_local_search_generators_exact_min_and_multi_d(fam):
+    """All 4 new BOBYQA/NM generators have exact global min lo == 0.0 and finite values across d in {2, 4, 6}."""
+    for dim in (2, 4, 6):
+        fn = ProbeFunction(fam, 200_123, dim=dim)
+        assert fn.lo == 0.0 and fn.hi > 0.0 and fn.iqr > 0.0
+        X = fn.sample_uniform(64, np.random.default_rng(dim))
+        vals = fn.eval_clean(X)
+        assert vals.shape == (64,) and np.isfinite(vals).all() and (vals >= 0.0).all()
+        # Evaluate at the exact planted center c -> must equal 0.0
+        if fam == "curved_tube_gen":
+            c = fn._curved_tube[1]
+        elif fam == "aniso_smooth_basin_gen":
+            c = fn._aniso_basin[1]
+        elif fam == "polyhedral_ridge_gen":
+            c = fn._poly_ridge[1]
+        else:
+            c = fn._asym_cusp[1]
+        assert float(fn.eval_clean(c[None])[0]) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_end_to_end_probe_p7_smoke(tmp_path):
+    for p in ("P7_gen", "P7_bal"):
+        run_probe_main(["--probe", p, "--out", str(tmp_path), "--task", "0", "--n_tasks", "1", "--workers", "1", "--smoke"])
+    report_dir = tmp_path / "report"
+    analyze_main(["--in_dir", str(tmp_path), "--out_dir", str(report_dir)])
+    plots_main(["--report_dir", str(report_dir)])
+    assert (report_dir / "summary_report_P7.md").exists()
+    for fname in (
+        "dominance_P7_gen.csv",
+        "portfolio_P7_vbs_sbs.csv",
+        "label_stability_P7.csv",
+        "rf_selector_baseline_P7.csv",
+    ):
+        assert (report_dir / fname).exists(), f"missing {fname}"
+    assert (report_dir / "plots" / "p7_new_gen_dominance.png").exists()
+    assert (report_dir / "plots" / "p7_rebalanced_vbs_stability.png").exists()

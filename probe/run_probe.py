@@ -30,6 +30,8 @@ from probe.landscapes import (
     PROBE_P4_FAMILIES,
     PROBE_P5_FAMILIES,
     PROBE_P6_FAMILIES,
+    PROBE_P7_BAL_FAMILIES,
+    PROBE_P7_GEN_FAMILIES,
     ProbeFunction,
     discover_real_hpo_tasks,
     extract_ela_features,
@@ -45,6 +47,8 @@ from probe.optimizers import (
     PROBE_P4_OPTS,
     PROBE_P5_OPTS,
     PROBE_P6_OPTS,
+    PROBE_P7_BAL_OPTS,
+    PROBE_P7_GEN_OPTS,
     SNAP_AUDIT_OPTS,
     get_backend_info,
     has_bobyqa,
@@ -72,8 +76,8 @@ def extract_landscape_features(X: np.ndarray, y: np.ndarray, t: int) -> list[flo
 def check_required_deps(probe: str, strict: bool = False) -> dict[str, str]:
     """Inspect active probe backends; fail loudly when strict=True and a required package is missing or downgraded."""
     info = get_backend_info()
-    needed_bbob = probe in ("A", "B", "C", "snap", "P1", "P2", "P3", "P4", "P6")
-    needed_bobyqa = probe in ("P1", "P2", "P3", "P4", "P5", "P6")
+    needed_bbob = probe in ("A", "B", "C", "snap", "P1", "P2", "P3", "P4", "P6", "P7_gen")
+    needed_bobyqa = probe in ("P1", "P2", "P3", "P4", "P5", "P6", "P7_gen", "P7_bal")
     needed_cma = probe in ("A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6")
     needed_tpe = probe in ("A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6")
 
@@ -96,7 +100,7 @@ def check_required_deps(probe: str, strict: bool = False) -> dict[str, str]:
 
 
 def _filter_opts(opts: list[str], bobyqa_ok: bool) -> list[str]:
-    return [o for o in opts if bobyqa_ok or o != "BOBYQA"]
+    return [o for o in opts if bobyqa_ok or o not in ("BOBYQA", "BOBYQA_1E4")]
 
 
 def build_jobs(probe: str, smoke: bool = False) -> list[dict[str, Any]]:
@@ -368,6 +372,74 @@ def build_jobs(probe: str, smoke: bool = False) -> list[dict[str, Any]]:
                             "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
                             "snap_grid": snap_grid, "seeds": seeds, "opts": opts,
                         })
+
+    # ---------------------------------------------------------------------------------- Probe P7 (New BOBYQA/NM Gens & Rebalanced Stage-1 Pool)
+    elif probe == "P7_gen":
+        # Validate 4 new BOBYQA/NM procedural generators + fixed high-d GP lengthscales + BOBYQA rhoend=2e-3 snapping
+        opts = _filter_opts(list(PROBE_P7_GEN_OPTS), bobyqa_ok)
+        if smoke:
+            slices = [
+                (2, 25, ["curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen", "gp_rff"], 2, 1),
+                (4, 25, ["curved_tube_gen", "polyhedral_ridge_gen", "gp_rff"], 2, 1),
+            ]
+            snap_fams = ["curved_tube_gen", "valley_gen"]
+            snap_grid_cfg = [(2, 25)]
+            snap_n_fn, snap_seeds = 2, 1
+        else:
+            slices = [
+                (2, 50, list(PROBE_P7_GEN_FAMILIES), 50, 3),
+                (4, 100, list(PROBE_P7_GEN_FAMILIES), 30, 3),
+                (6, 100, list(PROBE_P7_GEN_FAMILIES), 25, 2),
+            ]
+            snap_fams = ["curved_tube_gen", "aniso_smooth_basin_gen", "valley_gen", "gp_rff", "bbob_f10", "bbob_f12"]
+            if not has_ioh:
+                snap_fams = [f for f in snap_fams if not f.startswith("bbob_f")]
+            snap_grid_cfg = [(2, 50), (6, 100)]
+            snap_n_fn, snap_seeds = 25, 2
+        for dim, budget, fams, n_fn, seeds in slices:
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P7_gen|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P7_gen", "family": fam, "i": PROBE_BASE_IDX + 160_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
+        snap_opts = _filter_opts(["BOBYQA", "BOBYQA_1E4"], bobyqa_ok)
+        if snap_opts:
+            for dim, budget in snap_grid_cfg:
+                for snap_grid in (True, False):
+                    for fam in snap_fams:
+                        for j in range(snap_n_fn):
+                            jobs.append({
+                                "job_id": f"P7_snap|{fam}|d{dim}|b{budget}|s{int(snap_grid)}|{j}",
+                                "probe": "P7_snap", "family": fam, "i": PROBE_BASE_IDX + 165_000 + j,
+                                "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                                "snap_grid": snap_grid, "seeds": snap_seeds, "opts": snap_opts,
+                            })
+
+    elif probe == "P7_bal":
+        # Rebalanced Stage-1 candidate corpus dry-run: cross-seed VBS-SBS, 6-seed BEST stability, RF/GBDT audit across d={2,4,6}
+        opts = _filter_opts(list(PROBE_P7_BAL_OPTS), bobyqa_ok)
+        if smoke:
+            slices = [
+                (2, 25, ["gp_rff", "curved_tube_gen", "polyhedral_ridge_gen", "multibasin_gen"], 4, 4),
+            ]
+        else:
+            slices = [
+                (2, 50, list(PROBE_P7_BAL_FAMILIES), 60, 6),
+                (4, 75, list(PROBE_P7_BAL_FAMILIES), 40, 6),
+                (6, 100, list(PROBE_P7_BAL_FAMILIES), 30, 6),
+            ]
+        for dim, budget, fams, n_fn, seeds in slices:
+            for fam in fams:
+                for j in range(n_fn):
+                    jobs.append({
+                        "job_id": f"P7_bal|{fam}|d{dim}|b{budget}|{j}",
+                        "probe": "P7_bal", "family": fam, "i": PROBE_BASE_IDX + 170_000 + j,
+                        "dim": dim, "budget": budget, "noise_mode": "none", "noise_sigma": 0.0,
+                        "snap_grid": True, "seeds": seeds, "opts": opts,
+                    })
     else:
         raise ValueError(f"Unknown probe: {probe!r}")
     return jobs
@@ -540,9 +612,49 @@ def run_p2_ela_reference(out: Path, smoke: bool):
     print(f"[INFO] Wrote {len(rows)} ground-truth 256-Sobol ELA reference vectors to {path}", flush=True)
 
 
+def run_p7_ela_reference(out: Path, smoke: bool):
+    """Compute ground-truth 256-Sobol 20-D ELA features for all 24 BBOB + P7 balanced procedural generators (task 0)."""
+    from scipy.stats import qmc
+
+    path = out / "probe_P7_ela_ref.jsonl"
+    has_ioh = _has_ioh()
+    bbob_fams = list(BBOB_FAMILIES) if has_ioh else []
+    proc_fams = list(PROBE_P7_BAL_FAMILIES)
+    if smoke:
+        bbob_fams = bbob_fams[:4]
+        proc_fams = ["gp_rff", "curved_tube_gen", "aniso_smooth_basin_gen", "polyhedral_ridge_gen", "asym_cusp_funnel_gen"]
+        slices = [(2, 3), (4, 2)]
+    else:
+        slices = [(2, 40), (4, 25), (6, 20)]
+
+    all_fams = bbob_fams + proc_fams
+    rows = []
+    for dim, n_fn in slices:
+        for fam in all_fams:
+            for j in range(n_fn):
+                fn = ProbeFunction(fam, PROBE_BASE_IDX + 175_000 + j, dim=dim)
+                rng = np.random.default_rng(seed_of("ela-ref-p7", fn.fid))
+                X = qmc.Sobol(dim, scramble=True, seed=rng).random_base2(8)  # 256 points
+                y = fn.eval_clean(X)
+                rows.append(json.dumps({
+                    "probe": "P7_ela",
+                    "suite": fn.suite,
+                    "family": fn.family,
+                    "group": fn.group,
+                    "fid": fn.fid,
+                    "dim": dim,
+                    "ela": extract_ela_features(X, y),
+                }))
+    path.write_text("\n".join(rows) + "\n")
+    print(f"[INFO] Wrote {len(rows)} ground-truth 256-Sobol P7 ELA reference vectors to {path}", flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--probe", required=True, choices=["A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6"])
+    ap.add_argument(
+        "--probe", required=True,
+        choices=["A", "B", "C", "D", "snap", "P1", "P2", "P3", "P4", "P5", "P6", "P7_gen", "P7_bal"],
+    )
     ap.add_argument("--out", required=True)
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--n_tasks", type=int, default=1)
@@ -590,6 +702,8 @@ def main(argv=None):
         run_real_hpo_slice(out, smoke=a.smoke, max_tasks=a.real_hpo_max)
     if a.probe == "P2" and a.task == 0:
         run_p2_ela_reference(out, smoke=a.smoke)
+    if a.probe == "P7_gen" and a.task == 0:
+        run_p7_ela_reference(out, smoke=a.smoke)
 
     print(f"probe={a.probe} task={a.task} complete in {(time.time() - t0) / 60:.1f} min", flush=True)
 

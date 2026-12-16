@@ -27,7 +27,7 @@ from datagen.check_corpus import boot_ci
 def load_probe_df(in_dir: Path) -> pd.DataFrame:
     rows = []
     for p in sorted(in_dir.glob("probe_*.jsonl")):
-        if p.name == "probe_P2_ela_ref.jsonl":
+        if p.name.endswith("_ela_ref.jsonl"):
             continue
         with open(p) as fh:
             for line in fh:
@@ -49,8 +49,8 @@ def load_probe_df(in_dir: Path) -> pd.DataFrame:
     return df
 
 
-def load_ela_ref_df(in_dir: Path) -> pd.DataFrame:
-    p = in_dir / "probe_P2_ela_ref.jsonl"
+def load_ela_ref_df(in_dir: Path, filename: str = "probe_P2_ela_ref.jsonl") -> pd.DataFrame:
+    p = in_dir / filename
     if not p.exists():
         return pd.DataFrame()
     rows = []
@@ -493,7 +493,7 @@ def _compute_xseed_vbs_sbs(P_sel: pd.DataFrame, P_eval: pd.DataFrame, tag: str, 
     return pd.DataFrame(rows)
 
 
-def compute_portfolio_vbs_sbs_multimetric(df_p5: pd.DataFrame, max_k: int = 6) -> pd.DataFrame:
+def compute_portfolio_vbs_sbs_multimetric(df_p5: pd.DataFrame, max_k: int = 6, prefix: str = "P5") -> pd.DataFrame:
     """Unbiased cross-seed VBS-SBS frontier under BOTH raw mean_lr and per-function [0, 1] normalized regret."""
     frames = []
     sub = df_p5[df_p5["opt"] != "RS"]
@@ -504,7 +504,7 @@ def compute_portfolio_vbs_sbs_multimetric(df_p5: pd.DataFrame, max_k: int = 6) -
             sel_seeds, eval_seeds = seeds[:half], seeds[half:]
             P_sel = gd[gd["seed"].isin(sel_seeds)].pivot_table(index="fid", columns="opt", values="mean_lr", aggfunc="mean").dropna()
             P_eval = gd[gd["seed"].isin(eval_seeds)].pivot_table(index="fid", columns="opt", values="mean_lr", aggfunc="mean").dropna()
-            f_raw = _compute_xseed_vbs_sbs(P_sel, P_eval, f"P5_d{int(dim)}_raw_mean_lr", max_k=max_k)
+            f_raw = _compute_xseed_vbs_sbs(P_sel, P_eval, f"{prefix}_d{int(dim)}_raw_mean_lr", max_k=max_k)
             if not f_raw.empty:
                 frames.append(f_raw)
             # Normalize per function strictly within each split (0 = best opt, 1 = worst non-RS opt)
@@ -514,17 +514,22 @@ def compute_portfolio_vbs_sbs_multimetric(df_p5: pd.DataFrame, max_k: int = 6) -
                 Pe = P_eval.loc[common]
                 ns = Ps.sub(Ps.min(axis=1), axis=0).div(np.maximum(Ps.max(axis=1) - Ps.min(axis=1), 1e-6), axis=0)
                 ne = Pe.sub(Pe.min(axis=1), axis=0).div(np.maximum(Pe.max(axis=1) - Pe.min(axis=1), 1e-6), axis=0)
-                f_norm = _compute_xseed_vbs_sbs(ns, ne, f"P5_d{int(dim)}_norm_01", max_k=max_k)
+                f_norm = _compute_xseed_vbs_sbs(ns, ne, f"{prefix}_d{int(dim)}_norm_01", max_k=max_k)
                 if not f_norm.empty:
                     frames.append(f_norm)
         else:
-            f_raw = compute_portfolio_vbs_sbs(gd, f"P5_d{int(dim)}_raw_mean_lr", max_k=max_k)
+            f_raw = compute_portfolio_vbs_sbs(gd, f"{prefix}_d{int(dim)}_raw_mean_lr", max_k=max_k)
             if not f_raw.empty:
                 frames.append(f_raw)
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def analyze_p5_label_stability(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -> pd.DataFrame:
+def analyze_p5_label_stability(
+    df_p5: pd.DataFrame,
+    vbs_df: pd.DataFrame,
+    prefix: str = "P5",
+    deltas: tuple[float, ...] = (0.0, 0.05, 0.10, 0.20),
+) -> pd.DataFrame:
     """Split-half seed agreement & margin-filtering curve for instance-level BEST labels."""
     if df_p5.empty or vbs_df.empty:
         return pd.DataFrame()
@@ -537,7 +542,7 @@ def analyze_p5_label_stability(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -> pd.
         eval_seeds = seeds[half:]
         max_tr = half
 
-        scope_df = vbs_df[vbs_df["scope"] == f"P5_d{int(dim)}_raw_mean_lr"]
+        scope_df = vbs_df[vbs_df["scope"] == f"{prefix}_d{int(dim)}_raw_mean_lr"]
         for k in (2, 3, 4):
             k_rows = scope_df[scope_df["K"] == k]
             if k_rows.empty:
@@ -566,7 +571,7 @@ def analyze_p5_label_stability(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -> pd.
                 # Eval regret when executing tr_win on held-out eval_seeds
                 chosen_lr = pd.Series([P_ev.loc[fid, opt] for fid, opt in tr_win.items()], index=common)
 
-                for delta in (0.0, 0.05, 0.10, 0.20):
+                for delta in deltas:
                     keep = margins >= delta
                     n_keep = int(keep.sum())
                     if n_keep < 3:
@@ -588,7 +593,7 @@ def analyze_p5_label_stability(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -> pd.
     return pd.DataFrame(rows)
 
 
-def analyze_p5_rf_selector_baseline(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -> pd.DataFrame:
+def analyze_p5_rf_selector_baseline(df_p5: pd.DataFrame, vbs_df: pd.DataFrame, prefix: str = "P5") -> pd.DataFrame:
     """Reviewer #2 Baseline: honest closed-loop regret of ELA + RF/GBDT meta-selector STRICTLY at t=n_init
     (zero free evaluations!), cross-seed unbiased (trained on sel_seeds, evaluated on held-out eval_seeds),
     using consistent global SBS and portfolio SBS.
@@ -612,7 +617,7 @@ def analyze_p5_rf_selector_baseline(df_p5: pd.DataFrame, vbs_df: pd.DataFrame) -
         half = len(seeds) // 2
         sel_seeds, eval_seeds = seeds[:half], seeds[half:]
 
-        scope_df = vbs_df[vbs_df["scope"] == f"P5_d{int(dim)}_raw_mean_lr"]
+        scope_df = vbs_df[vbs_df["scope"] == f"{prefix}_d{int(dim)}_raw_mean_lr"]
         if scope_df.empty:
             continue
 
@@ -762,6 +767,53 @@ def analyze_p6_snap_and_cost(df_p6: pd.DataFrame) -> pd.DataFrame:
             "barnard_312c_h_360k": round(wall_360k, 2),
         })
     return pd.DataFrame(rows)
+
+
+def analyze_p7_gen_dominance(df_p7g: pd.DataFrame) -> pd.DataFrame:
+    """P7_gen dominance table with paired bootstrap CIs for BOBYQA & NM vs GP_YJ_LOGEI and TURBO."""
+    if df_p7g.empty:
+        return pd.DataFrame()
+    # Exclude BOBYQA_1E4 control from primary winner selection so BOBYQA (2e-3) is evaluated cleanly against GP/TURBO/NM
+    core = df_p7g[df_p7g["opt"] != "BOBYQA_1E4"]
+    dom = _dominance_rows(core, ["dim", "suite", "family"])
+    if dom.empty:
+        return dom
+
+    extra_rows = []
+    for (dim, suite, family), g in df_p7g.groupby(["dim", "suite", "family"]):
+        piv = g.pivot_table(index="fid", columns="opt", values="mean_lr", aggfunc="mean").dropna()
+        rec = {"dim": int(dim), "suite": suite, "family": family}
+        bo_cols = [c for c in ("GP_YJ_LOGEI", "GP_LOGEI", "TURBO") if c in piv.columns]
+        loc_cols = [c for c in ("BOBYQA", "NM") if c in piv.columns]
+        if "BOBYQA" in piv.columns and "GP_YJ_LOGEI" in piv.columns and len(piv) >= 2:
+            d_bg = piv["GP_YJ_LOGEI"] - piv["BOBYQA"]
+            lo, hi = boot_ci(d_bg)
+            rec.update({"bobyqa_vs_gp_yj": round(float(d_bg.mean()), 4), "bobyqa_ci_lo": round(float(lo), 4), "bobyqa_ci_hi": round(float(hi), 4)})
+        if "NM" in piv.columns and "GP_YJ_LOGEI" in piv.columns and len(piv) >= 2:
+            d_ng = piv["GP_YJ_LOGEI"] - piv["NM"]
+            lo, hi = boot_ci(d_ng)
+            rec.update({"nm_vs_gp_yj": round(float(d_ng.mean()), 4), "nm_ci_lo": round(float(lo), 4), "nm_ci_hi": round(float(hi), 4)})
+        if "BOBYQA" in piv.columns and "NM" in piv.columns and len(piv) >= 2:
+            d_bn = piv["NM"] - piv["BOBYQA"]  # >0 = BOBYQA beats NM; <0 = NM beats BOBYQA
+            rec["bobyqa_vs_nm"] = round(float(d_bn.mean()), 4)
+        if bo_cols and loc_cols and len(piv) >= 2:
+            best_bo = str(piv[bo_cols].mean().idxmin())
+            best_loc = str(piv[loc_cols].mean().idxmin())
+            d_lb = piv[best_bo] - piv[best_loc]
+            lo, hi = boot_ci(d_lb)
+            rec.update({
+                "best_bo": best_bo,
+                "best_local": best_loc,
+                "local_vs_bo_lead": round(float(d_lb.mean()), 4),
+                "local_vs_bo_ci_lo": round(float(lo), 4),
+                "local_vs_bo_ci_hi": round(float(hi), 4),
+                "sig_regime": "LOCAL" if lo > 0 else ("BO" if hi < 0 else "TIE"),
+            })
+        if "BOBYQA_1E4" in piv.columns:
+            rec["lr_BOBYQA_1E4"] = round(float(piv["BOBYQA_1E4"].mean()), 4)
+        extra_rows.append(rec)
+    extra_df = pd.DataFrame(extra_rows)
+    return dom.merge(extra_df, on=["dim", "suite", "family"], how="left")
 
 
 def main(argv=None):
@@ -961,6 +1013,65 @@ def main(argv=None):
         ]
         (out_dir / "summary_report_v2.md").write_text("\n".join(header_v2 + md_v2) + "\n")
         md.extend(["---", ""] + md_v2)
+
+    # ------------------------------------------------------------------------------ Probe P7 Sections
+    md_p7: list[str] = []
+    df_p7g = df[df["probe"] == "P7_gen"]
+    ela_p7_df = load_ela_ref_df(in_dir, filename="probe_P7_ela_ref.jsonl")
+    if not df_p7g.empty:
+        dom_p7 = analyze_p7_gen_dominance(df_p7g)
+        dom_p7.to_csv(out_dir / "dominance_P7_gen.csv", index=False)
+        md_p7.append("## P7_gen — New BOBYQA/NM Generators & High-D GP Lengthscale Fix")
+        show_cols = [c for c in [
+            "dim", "family", "n_funcs", "winner", "winner_mean_lr", "runner_up", "lead_vs_2nd", "sig_winner",
+            "lead_vs_RS", "below_lo_rate", "best_local", "best_bo", "local_vs_bo_lead", "sig_regime",
+        ] if c in dom_p7.columns]
+        md_p7.append("\n```\n" + dom_p7[show_cols].to_string(index=False) + "\n```\n")
+        if not ela_p7_df.empty:
+            cov_p7 = analyze_p2_ela_coverage(ela_p7_df)
+            if not cov_p7.empty:
+                cov_p7.to_csv(out_dir / "ela_coverage_P7.csv", index=False)
+                n_warn = int(cov_p7["leakage_warning"].sum()) if "leakage_warning" in cov_p7.columns else 0
+                md_p7.append(f"### P7 BBOB-24 ELA Coverage & Leakage Audit\n- **ELA near-clone leakage warnings:** `{n_warn} / {len(cov_p7)}`")
+                md_p7.append("\n```\n" + cov_p7.to_string(index=False) + "\n```\n")
+
+    df_p7s = df[df["probe"] == "P7_snap"]
+    if not df_p7s.empty:
+        snap_p7 = analyze_p6_snap_and_cost(df_p7s)
+        if not snap_p7.empty:
+            snap_p7.to_csv(out_dir / "bobyqa_snap_P7.csv", index=False)
+            md_p7.append("## P7_snap — BOBYQA `rhoend=2e-3` vs `BOBYQA_1E4` (`1e-4`) Grid-Snapping Audit")
+            md_p7.append("\n```\n" + snap_p7.to_string(index=False) + "\n```\n")
+
+    df_p7b = df[df["probe"] == "P7_bal"]
+    if not df_p7b.empty:
+        vbs_p7 = compute_portfolio_vbs_sbs_multimetric(df_p7b, max_k=4, prefix="P7")
+        if not vbs_p7.empty:
+            vbs_p7.to_csv(out_dir / "portfolio_P7_vbs_sbs.csv", index=False)
+        stab_p7 = analyze_p5_label_stability(df_p7b, vbs_p7, prefix="P7", deltas=(0.0, 0.05, 0.10, 0.15, 0.20))
+        if not stab_p7.empty:
+            stab_p7.to_csv(out_dir / "label_stability_P7.csv", index=False)
+        rf_p7 = analyze_p5_rf_selector_baseline(df_p7b, vbs_p7, prefix="P7")
+        if not rf_p7.empty:
+            rf_p7.to_csv(out_dir / "rf_selector_baseline_P7.csv", index=False)
+        md_p7.append("## P7_bal — Rebalanced Stage-1 Corpus Dry-Run (Cross-Seed VBS-SBS, Stability & RF/GBDT)")
+        if not vbs_p7.empty:
+            cols_v = ["scope", "K", "portfolio", "SBS_opt", "VBS_gain_over_SBS", "pct_of_full_VBS_gain", "winner_entropy_bits", "loo_marginal_drop"]
+            md_p7.append("\n### Cross-Seed VBS-SBS Frontier\n```\n" + vbs_p7[cols_v].to_string(index=False) + "\n```\n")
+        if not stab_p7.empty:
+            md_p7.append("\n### Instance-Level `BEST` Seed-Split Stability\n```\n" + stab_p7.to_string(index=False) + "\n```\n")
+        if not rf_p7.empty:
+            md_p7.append("\n### Reviewer #2 Tabular Meta-Selector Baseline (`t=n_init`)\n```\n" + rf_p7.to_string(index=False) + "\n```\n")
+
+    if md_p7:
+        header_p7 = [
+            "# Probe P7 Decision Report (New BOBYQA/NM Generators & Rebalanced Stage-1 Pool)",
+            f"- **Source:** `{in_dir}`",
+            f"- **Total trajectories analyzed:** `{len(df):,}` across probes `{sorted(df['probe'].unique().tolist())}`",
+            "",
+        ]
+        (out_dir / "summary_report_P7.md").write_text("\n".join(header_p7 + md_p7) + "\n")
+        md.extend(["---", ""] + md_p7)
 
     report_path = out_dir / "summary_report.md"
     report_path.write_text("\n".join(md) + "\n")

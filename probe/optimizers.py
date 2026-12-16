@@ -83,6 +83,13 @@ PROBE_P6_OPTS = [
     "GP_LOGEI", "GP_YJ_LOGEI", "GP_RANK_LOGEI", "TURBO",
     "BOBYQA", "NM", "POWELL", "LBFGS_FD", "CMA", "DE", "RF_BO", "TPE",
 ]
+# Probe P7 focused Stage-1 candidate portfolios (BOBYQA uses rhoend=2e-3; BOBYQA_1E4 is legacy control)
+PROBE_P7_GEN_OPTS = [
+    "GP_YJ_LOGEI", "GP_LOGEI", "TURBO", "BOBYQA", "BOBYQA_1E4", "NM", "RS",
+]
+PROBE_P7_BAL_OPTS = [
+    "GP_YJ_LOGEI", "BOBYQA", "TURBO", "NM", "RS",
+]
 
 
 def has_bobyqa() -> bool:
@@ -455,8 +462,12 @@ def _run_turbo(ev: _Evaluator, key: str):
             best_y = float("inf")
 
 
-def _run_bobyqa(ev: _Evaluator, key: str):
-    """Derivative-free quadratic trust-region interpolation (Py-BOBYQA) with restarts until budget exhaustion."""
+def _run_bobyqa(ev: _Evaluator, key: str, rhoend: float = 2e-3):
+    """Derivative-free quadratic trust-region interpolation (Py-BOBYQA) with restarts until budget exhaustion.
+
+    Default rhoend=2e-3 aligns the trust-region floor with the Q=1000 token grid spacing (1/999 ~= 1e-3),
+    preventing sub-grid quadratic stencil corruption observed in Probe P6 at rhoend=1e-4.
+    """
     import pybobyqa  # type: ignore
 
     d = ev.fn.dim
@@ -486,7 +497,7 @@ def _run_bobyqa(ev: _Evaluator, key: str):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 pybobyqa.solve(
-                    obj, x0, bounds=(lb, ub), rhobeg=rhobeg, rhoend=1e-4,
+                    obj, x0, bounds=(lb, ub), rhobeg=rhobeg, rhoend=rhoend,
                     maxfun=300, objfun_has_noise=noisy,
                 )
         except _BudgetDone:
@@ -1029,7 +1040,9 @@ def run_optimizer(
         elif opt_name == "TURBO":
             _run_turbo(ev, key)
         elif opt_name == "BOBYQA":
-            _run_bobyqa(ev, key)
+            _run_bobyqa(ev, key, rhoend=2e-3)
+        elif opt_name == "BOBYQA_1E4":
+            _run_bobyqa(ev, key, rhoend=1e-4)
         elif opt_name == "NM":
             _run_nm(ev, key)
         elif opt_name == "POWELL":
