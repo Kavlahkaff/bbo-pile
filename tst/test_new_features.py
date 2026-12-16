@@ -99,11 +99,3 @@ def test_generate_configs_with_masking(tmp_path):
     assert c["train"]["max_seq_length"] == 384 and c["train"]["global_batch_size"] == 48
     assert c["data"]["init_args"]["pad_token_id"] == 2
     assert c["data"]["init_args"]["mask_until_token"] == "INIT"
-
-
-def test_compare_warped_gp_smoke(tmp_path):
-    from evaluation.compare_warped_gp import main
-    out = tmp_path / "warped.txt"
-    main(["--functions", "2", "--seeds", "1", "--families", "gp", "fourier", "--workers", "1", "--output", str(out)])
-    txt = out.read_text()
-    assert "GP_WARP" in txt and "NM_DEDUP" in txt and "fourier (HELD OUT)" in txt

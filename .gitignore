@@ -7,3 +7,4 @@ wandb/
 *.tgz
 configs/generated/
 archive_*/
+fetched/

@@ -1,17 +1,20 @@
 """
-Checks for the tokenizer:
+Checks for the tokenizer (supports both legacy 2D and Stage-1 multi-dimensional exports):
     - round trip encode/decode on --n lines of every export
     - every number 0..999 and every tag of the symbol file is exactly one token
-    - the fixed search-space header always tokenizes the same way
-    - tokens per trajectory (mean / p95 / max) per export, split full vs shorter trajectories
-    - total train tokens per export (extrapolated from a sample if the export is large)
+    - prefix boundary concatenation (no token merging across | or INIT into k0,...,k_{d-1}) for every dimension
+    - the fixed search-space header always tokenizes identically within each dimension (1 tokenization per dim)
+    - tokens per trajectory (mean / p95 / max) per export, split overall + per-dimension + full vs shorter
+    - real train tokens, block tokens per epoch, and non-pad fraction per export
 
-    python check_tokenizer.py --tokenizer_dir tok --symbols tokenizer_symbols.txt --exports exp/ALL
+    python generate_training_data/check_tokenizer.py --tokenizer_dir tok --symbols tokenizer_symbols_stage1.txt \
+        --exports exp/stage1_hybrid exp/stage1_noprefix --max_seq_length 1536
 """
 import argparse
 import json
 import random
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -36,14 +39,58 @@ class Tokenizer:
     def decode(self, ids):
         return self.processor.decode(list(map(int, ids)))
 
-HEADER = "search-space:{type:UNI,min_value:0.0,max_value:1.0,linear_scale}{type:UNI,min_value:0.0,max_value:1.0,linear_scale}"
+
+DIM_SPEC = "{type:UNI,min_value:0.0,max_value:1.0,linear_scale}"
+HEADER = f"search-space:{DIM_SPEC}{DIM_SPEC}"
 
 
-def n_trials(line):
+def header_of(dim: int) -> str:
+    return "search-space:" + DIM_SPEC * int(dim)
+
+
+def dim_of_line(line: str) -> int | None:
+    if not line.startswith("search-space:"):
+        return None
+    head = line.split(",algorithm:")[0]
+    d = head.count(DIM_SPEC)
+    return d if (d > 0 and head == header_of(d)) else None
+
+
+def n_trials(line: str) -> int:
     return line.count("|")
 
 
-def main():
+def _strip_ws(tok: Tokenizer, s: str) -> list[int]:
+    return [i for i in tok.encode(s, bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"]
+
+
+def _check_boundary_for_dim(tok: Tokenizer, dim: int, seps: list[str]) -> list[str]:
+    fails = []
+    hdr = header_of(dim)
+    hist_pt = ",".join(str((12 + 23 * j) % 1000) for j in range(dim))
+    test_pts = [
+        [0] * dim,
+        [5 if j % 2 == 0 else 999 for j in range(dim)],
+        [(420 + 77 * j) % 1000 for j in range(dim)],
+    ]
+    comma_ids = _strip_ws(tok, ",")
+    for sep in seps:
+        base = f"{hdr},algorithm:BEST,history:{hist_pt}*0{sep}"
+        base_ids = tok.encode(base, bos=False).tolist()
+        for pt in test_pts:
+            want = list(base_ids)
+            for j, coord in enumerate(pt):
+                if j > 0:
+                    want += comma_ids
+                want += _strip_ws(tok, str(coord))
+            pt_str = ",".join(str(c) for c in pt)
+            got = tok.encode(f"{base}{pt_str}", bos=False).tolist()
+            if got != want:
+                fails.append(f"d={dim}:{sep}{pt_str}")
+    return fails
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer_dir", required=True)
     ap.add_argument("--symbols", required=True)
@@ -51,16 +98,13 @@ def main():
     ap.add_argument("--n", type=int, default=100, help="lines per export for the round trip")
     ap.add_argument("--sample", type=int, default=20000, help="lines per export for the length statistics")
     ap.add_argument("--max_seq_length", type=int, default=1024)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     tok = Tokenizer(args.tokenizer_dir)
     report, ok = {"vocab_size": tok.vocab_size}, True
 
     def single(s):
-        ids = tok.encode(s, bos=False).tolist()
-        # sentencepiece may emit the word-boundary piece first; a symbol counts as one token if it is one piece
-        ids = [i for i in ids if tok.processor.id_to_piece(i) != "▁"]
-        return len(ids) == 1
+        return len(_strip_ws(tok, s)) == 1
 
     bad_num = [i for i in range(1000) if not single(str(i))]
     symbols = [l.strip() for l in open(args.symbols) if l.strip() and not l.startswith("#")]
@@ -69,25 +113,11 @@ def main():
     report["symbols_not_single_token"] = bad_sym
     ok &= not bad_num and not bad_sym
 
-    # verify prefix boundary concatenation (no token merging across | or INIT into k0,k1)
-    boundary_fail = []
-    for sep in (["|", "INIT"] if "INIT" in symbols else ["|"]):
-        base = f"{HEADER},algorithm:BEST,history:12,34*0{sep}"
-        base_ids = tok.encode(base, bos=False).tolist()
-        for k0, k1 in [(0, 0), (5, 999), (420, 77)]:
-            want = base_ids + [i for i in tok.encode(str(k0), bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"] \
-                + [i for i in tok.encode(",", bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"] \
-                + [i for i in tok.encode(str(k1), bos=False).tolist() if tok.processor.id_to_piece(i) != "▁"]
-            got = tok.encode(f"{base}{k0},{k1}", bos=False).tolist()
-            if got != want:
-                boundary_fail.append(f"{sep}{k0},{k1}")
-    report["prefix_boundary_failures"] = boundary_fail
-    ok &= not boundary_fail
-
     eos_id = tok.processor.eos_id()
-
     rnd = random.Random(0)
-    headers = set()
+    headers_by_dim: dict[int, set[tuple[int, ...]]] = defaultdict(set)
+    seen_dims: set[int] = set()
+
     for d in args.exports:
         eos_found = 0
         lines = open(Path(d) / "train.txt", encoding="utf-8").read().splitlines()
@@ -99,25 +129,66 @@ def main():
         for line in sample[: args.n]:
             if tok.decode(tok.encode(line, bos=False)) != line:
                 rt_fail += 1
-        lens = {"full": [], "shorter": []}
+
+        lens_overall: list[int] = []
+        lens_by_dim: dict[int, list[int]] = defaultdict(list)
+        lens_split: dict[str, list[int]] = {"full": [], "shorter": []}
+
         for line in sample:
             ids = tok.encode(line, bos=False)
             n = len(ids)
             if eos_id >= 0 and int((ids == eos_id).any()):
                 eos_found += 1
-            lens["full" if n_trials(line) >= 50 else "shorter"].append(n)
-            if line.startswith(HEADER):
+            lens_overall.append(n)
+            dim = dim_of_line(line)
+            if dim is not None:
+                seen_dims.add(dim)
+                lens_by_dim[dim].append(n)
                 head = line.split(",algorithm:")[0]
-                headers.add(tuple(tok.encode(head, bos=False).tolist()))
-        all_lens = lens["full"] + lens["shorter"]
-        stats = {k: {"n": len(v), "mean": float(np.mean(v)), "p95": float(np.percentile(v, 95)), "max": int(max(v))}
-                 for k, v in lens.items() if v}
-        total = float(np.mean(all_lens)) * len(lines)
-        report[str(d)] = {"lines": len(lines), "roundtrip_failures": rt_fail, "eos_in_lines": eos_found,
-                          "tokens_per_line": stats, "train_tokens_est": int(total)}
-        ok &= rt_fail == 0 and eos_found == 0 and max(all_lens) <= args.max_seq_length
-    report["distinct_header_tokenizations"] = len(headers)
-    ok &= len(headers) == 1
+                headers_by_dim[dim].add(tuple(tok.encode(head, bos=False).tolist()))
+                # Full trajectory ends with '|' (prefix lines end with k0,...,k_{d-1})
+                is_full = line.endswith("|")
+                lens_split["full" if is_full else "shorter"].append(n)
+            else:
+                lens_split["full" if n_trials(line) >= 50 else "shorter"].append(n)
+
+        def _summarize(v):
+            return {"n": len(v), "mean": float(np.mean(v)), "p95": float(np.percentile(v, 95)), "max": int(max(v))}
+
+        stats = {k: _summarize(v) for k, v in lens_split.items() if v}
+        stats_by_dim = {f"d{dim}": _summarize(v) for dim, v in sorted(lens_by_dim.items()) if v}
+        mean_len = float(np.mean(lens_overall))
+        real_total = mean_len * len(lines)
+        block_total = int(len(lines) * args.max_seq_length)
+        non_pad_frac = real_total / block_total if block_total > 0 else 0.0
+
+        report[str(d)] = {
+            "lines": len(lines),
+            "roundtrip_failures": rt_fail,
+            "eos_in_lines": eos_found,
+            "tokens_per_line": stats,
+            "tokens_per_line_by_dim": stats_by_dim,
+            "max_tokens": int(max(lens_overall)),
+            "train_tokens_est": int(real_total),
+            "block_tokens_per_epoch": block_total,
+            "non_pad_fraction": round(non_pad_frac, 4),
+        }
+        ok &= rt_fail == 0 and eos_found == 0 and max(lens_overall) <= args.max_seq_length
+
+    # Verify prefix boundary concatenation across all observed dimensions (default d=2 if empty)
+    check_dims = sorted(seen_dims) if seen_dims else [2]
+    seps = ["|", "INIT"] if "INIT" in symbols else ["|"]
+    boundary_fail = []
+    for dim in check_dims:
+        boundary_fail.extend(_check_boundary_for_dim(tok, dim, seps))
+    report["prefix_boundary_failures"] = boundary_fail
+    ok &= not boundary_fail
+
+    per_dim_hdr = {f"d{dim}": len(toks) for dim, toks in sorted(headers_by_dim.items())}
+    report["distinct_header_tokenizations_per_dim"] = per_dim_hdr
+    report["distinct_header_tokenizations"] = sum(per_dim_hdr.values())
+    ok &= bool(per_dim_hdr) and all(cnt == 1 for cnt in per_dim_hdr.values())
+
     report["ok"] = bool(ok)
     print(json.dumps(report, indent=1))
     sys.exit(0 if ok else 1)

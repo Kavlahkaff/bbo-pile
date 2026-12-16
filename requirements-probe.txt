@@ -1,9 +1,7 @@
-# Additional dependencies for the Barnard CPU dataset-expansion probes (P1-P6).
-# Install into .venv-datagen on Barnard before submitting full probes:
+# Additional dependencies for Barnard CPU probes and zero-shot BBOB-24 evaluation.
+# Install into .venv-datagen on Barnard:
 #   pip install -r requirements-probe.txt
 ioh
 Py-BOBYQA
-cma
-optuna
 scikit-learn
 matplotlib
