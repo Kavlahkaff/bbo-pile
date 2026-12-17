@@ -232,56 +232,49 @@ def test_end_to_end_stage1_pipeline(tmp_path):
     assert not bad_report["ok"]
     assert bad_report["bbob_leakage_count"] == 1
 
-    # 3. Export stage1_hybrid, stage1_noprefix, stage1_family, and stage1_inst_margin
-    exp_hybrid = tmp_path / "exp_hybrid"
+    # 3. Export with and without prefix lines
+    exp_prefix = tmp_path / "exp_prefix"
     exp_noprefix = tmp_path / "exp_noprefix"
-    exp_family = tmp_path / "exp_family"
-    exp_margin = tmp_path / "exp_margin"
+    common = ["--corpus", str(corpus_dir), "--marker", "--max_seq_length", "1536", "--workers", "1"]
+    compile_traces.main(common + ["--output_path", str(exp_prefix), "--include_init_prefix", "--n_prefixes", "2"])
+    compile_traces.main(common + ["--output_path", str(exp_noprefix), "--n_prefixes", "0"])
 
-    compile_traces.main([
-        "--corpus", str(corpus_dir), "--output_path", str(exp_hybrid),
-        "--marker", "--best_mode", "hybrid", "--best_margin", "0.20",
-        "--include_init_prefix", "--n_prefixes", "2", "--max_seq_length", "1536", "--workers", "1",
-    ])
-    compile_traces.main([
-        "--corpus", str(corpus_dir), "--output_path", str(exp_noprefix),
-        "--marker", "--best_mode", "hybrid", "--best_margin", "0.20",
-        "--n_prefixes", "0", "--max_seq_length", "1536", "--workers", "1",
-    ])
-    compile_traces.main([
-        "--corpus", str(corpus_dir), "--output_path", str(exp_family),
-        "--marker", "--best_mode", "family", "--max_seq_length", "1536", "--workers", "1",
-    ])
-    compile_traces.main([
-        "--corpus", str(corpus_dir), "--output_path", str(exp_margin),
-        "--marker", "--best_mode", "instance_margin", "--best_margin", "0.20",
-        "--max_seq_length", "1536", "--workers", "1",
-    ])
-
-    man_hyb = json.loads((exp_hybrid / "manifest.json").read_text())
+    man_pre = json.loads((exp_prefix / "manifest.json").read_text())
     man_np = json.loads((exp_noprefix / "manifest.json").read_text())
-    assert man_hyb["is_stage1"] is True
-    assert man_hyb["line_counts"]["train"] == 4 * man_np["line_counts"]["train"]
-    assert man_hyb["line_counts"]["val"] == man_np["line_counts"]["val"]
-    assert man_hyb["block_tokens_per_epoch"]["train_block_tokens"] == man_hyb["line_counts"]["train"] * 1536
-    assert set(man_hyb["label_shares_per_dim"]["train"].keys()) == {"2", "4", "6"}
-    assert "family_winners" in man_hyb and "margin_kept_rate_per_dim" in man_hyb
+    assert man_pre["line_counts"]["train"] == 4 * man_np["line_counts"]["train"]
+    assert man_pre["line_counts"]["val"] == man_np["line_counts"]["val"]
+
+    # BEST holds the runs of one optimizer per (dim, family): the one with the lowest mean over the train functions
+    scores = {}
+    for p in sorted(corpus_dir.glob("traj_*.jsonl")):
+        for line in open(p):
+            r = json.loads(line)
+            if r["split"] == "train" and r["opt"] != "RS":
+                scores.setdefault((r["dim"], r["family"]), {}).setdefault(r["opt"], []).append(r["mean_lr"])
+    assert set(man_np["family_winners"]) == {f"d{d}:{f}" for d, f in scores}
+    for (d, f), by_opt in scores.items():
+        means = {o: sum(v) / len(v) for o, v in by_opt.items()}
+        w = man_np["family_winners"][f"d{d}:{f}"]
+        assert w["winner"] == min(means, key=means.get) and w["lead"] >= 0
+    for fam in {f for _, f in scores}:
+        sources = {k.rsplit("_from_", 1)[1] for k in man_np["counts"] if k.startswith(f"train_{fam}_BEST_from_")}
+        assert sources == {man_np["family_winners"][f"d{d}:{f}"]["winner"] for d, f in scores if f == fam}
 
     # Verify zero BBOB lines in train.txt / valid.txt and every prefix line matches inference
-    for exp_dir in (exp_hybrid, exp_noprefix, exp_family, exp_margin):
+    for exp_dir in (exp_prefix, exp_noprefix):
         for fname in ("train.txt", "valid.txt"):
             txt = (exp_dir / fname).read_text()
             assert "bbob_f" not in txt
 
-    # Build lookup of all train records so we can verify every exported line in exp_hybrid/train.txt
+    # Build lookup of all train records so we can verify every exported line in exp_prefix/train.txt
     train_recs = []
     for p in sorted(corpus_dir.glob("traj_*.jsonl")):
         for line in open(p):
             r = json.loads(line)
             if r["split"] == "train":
                 train_recs.append(r)
-    hyb_train_lines = set((exp_hybrid / "train.txt").read_text().splitlines())
-    assert any(not l.endswith("|") for l in hyb_train_lines)
+    pre_train_lines = set((exp_prefix / "train.txt").read_text().splitlines())
+    assert any(not l.endswith("|") for l in pre_train_lines)
     # Reconstruct exact expected prefix lines from train_recs and verify every prefix line in train.txt is valid
     all_expected_prefixes = set()
     args_ref = SimpleNamespace(marker=True, include_init_prefix=True, n_prefixes=2, seed=0)
@@ -290,14 +283,14 @@ def test_end_to_end_stage1_pipeline(tmp_path):
             for l in compile_traces.lines_of(r, args_ref, winner=opt_w):
                 if not l.endswith("|"):
                     all_expected_prefixes.add(l)
-    actual_prefixes = {l for l in hyb_train_lines if not l.endswith("|")}
+    actual_prefixes = {l for l in pre_train_lines if not l.endswith("|")}
     assert actual_prefixes and actual_prefixes.issubset(all_expected_prefixes)
 
     # 4. Train tokenizer on <= 500 lines and run check_tokenizer across both exports
     tok_dir = tmp_path / "tok_stage1"
     sample_file = tmp_path / "tok_sample_500.txt"
-    hyb_lines = (exp_hybrid / "train.txt").read_text().splitlines()
-    sample_file.write_text("\n".join(hyb_lines[:500]) + "\n")
+    pre_lines = (exp_prefix / "train.txt").read_text().splitlines()
+    sample_file.write_text("\n".join(pre_lines[:500]) + "\n")
 
     subprocess.run(
         [
@@ -318,7 +311,7 @@ def test_end_to_end_stage1_pipeline(tmp_path):
             str(REPO_ROOT / "generate_training_data" / "check_tokenizer.py"),
             "--tokenizer_dir", str(tok_dir),
             "--symbols", str(SYMBOLS_STAGE1),
-            "--exports", str(exp_hybrid), str(exp_noprefix),
+            "--exports", str(exp_prefix), str(exp_noprefix),
             "--max_seq_length", "1536",
         ],
         capture_output=True,
@@ -330,5 +323,5 @@ def test_end_to_end_stage1_pipeline(tmp_path):
     assert chk_report["vocab_size"] == 1048
     assert chk_report["prefix_boundary_failures"] == []
     assert chk_report["distinct_header_tokenizations_per_dim"] == {"d2": 1, "d4": 1, "d6": 1}
-    assert chk_report[str(exp_hybrid)]["max_tokens"] <= 1536
+    assert chk_report[str(exp_prefix)]["max_tokens"] <= 1536
     assert chk_report[str(exp_noprefix)]["max_tokens"] <= 1536

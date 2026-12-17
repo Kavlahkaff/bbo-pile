@@ -36,12 +36,12 @@ def split_of(j):
 def run_function(job):
     from datagen.functions import Function
     from datagen.optimizers import OPTIMIZERS, Q, initial_design, run
-    family, i, split, opts, nm_dedup, gp_warped = job
+    family, i, split, opts, nm_dedup, gp_warped, gp_search = job
     fn, lines = Function(family, i), []
     for seed in range(SEEDS[split]):
         n_init = len(initial_design(fn.i, seed))
         for opt in opts or OPTIMIZERS:
-            X = run(opt, fn, seed, nm_dedup=nm_dedup, gp_warped=gp_warped)
+            X = run(opt, fn, seed, nm_dedup=nm_dedup, gp_warped=gp_warped, gp_search=gp_search)
             y = fn(X)
             lines.append(json.dumps({"fid": fn.fid, "family": family, "group": fn.group, "i": fn.i, "split": split,
                                      "seed": seed, "opt": opt, "n_init": n_init,
@@ -82,6 +82,7 @@ def main(argv=None):
                     help="families to generate (default: v3 families; include fourier for v4)")
     ap.add_argument("--nm_dedup", action="store_true", help="cache already-evaluated grid points in Nelder-Mead")
     ap.add_argument("--gp_warped", action="store_true", help="use rank-Gaussian output warping in GP-UCB")
+    ap.add_argument("--gp_search", choices=["short", "long"], default="short", help="how thoroughly GP-UCB searches its next point")
     ap.add_argument("--limit", type=int, default=None, help="debug: only the first N jobs of this task")
     ap.add_argument("--task", type=int, default=0)
     ap.add_argument("--n_tasks", type=int, default=1)
@@ -89,7 +90,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    jobs = [(fam, BASE + j, split_of(j), None, a.nm_dedup, a.gp_warped)
+    jobs = [(fam, BASE + j, split_of(j), None, a.nm_dedup, a.gp_warped, a.gp_search)
             for j in range(N_TEST + N_VAL + a.train) for fam in a.families
             if j < N_TEST or j < N_TEST + sum(n_functions(fam, s, a.train) for s in ("val", "train"))]
     jobs = jobs[a.task::a.n_tasks][:a.limit]

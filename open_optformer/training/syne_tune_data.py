@@ -34,6 +34,12 @@ class SyneTuneData(DataModule):
     pad_token_id: Optional[int] = None
     mask_until_token: Optional[str] = None
     mask_until_id: Optional[int] = field(init=False, repr=False, default=None)
+    packed: bool = False
+    """Blocks hold several whole runs (preprocess_data.py --pack): attention and positions are separate for every run."""
+    prefix_loss: str = "all"
+    """"last": prefix lines have a loss on their last point only. Needs ``packed``."""
+    start_id: Optional[int] = field(init=False, repr=False, default=None)
+    bar_id: Optional[int] = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -49,16 +55,30 @@ class SyneTuneData(DataModule):
         self.loss_weights = torch.ones((tokenizer.vocab_size))
         self.mask_until_id = None
         if self.mask_until_token is not None:
-            ids = [i for i in tokenizer.encode(self.mask_until_token, bos=False).tolist()
-                   if getattr(tokenizer, "processor", None) is None
-                   or tokenizer.processor.id_to_piece(i) != "\u2581"]
-            if len(ids) != 1:
-                raise ValueError(f"mask_until_token {self.mask_until_token!r} must be a single token, got {ids}")
-            self.mask_until_id = int(ids[0])
+            self.mask_until_id = self._single(tokenizer, self.mask_until_token)
+        self.bar_id = self._single(tokenizer, "|")
+        if self.packed:
+            self.start_id = int(tokenizer.encode("search-space", bos=False)[0])
+        elif self.prefix_loss != "all":
+            raise ValueError("prefix_loss needs packed data")
         #self.loss_weights = torch.zeros((tokenizer.vocab_size))
         #for cls in range(1000):
         #    idx = tokenizer.encode(str(cls))
         #    self.loss_weights[idx] = 1.0
+
+    @staticmethod
+    def _single(tokenizer: Tokenizer, text: str) -> int:
+        """Id of a text that is one token (sentencepiece may put a word boundary first)."""
+        ids = [i for i in tokenizer.encode(text, bos=False).tolist()
+               if getattr(tokenizer, "processor", None) is None or tokenizer.processor.id_to_piece(i) != "\u2581"]
+        if len(ids) != 1:
+            raise ValueError(f"{text!r} must be a single token, got {ids}")
+        return int(ids[0])
+
+    def masking(self) -> dict:
+        """Arguments of packing.mask_targets."""
+        return {"pad_token_id": self.pad_token_id, "mask_until_id": self.mask_until_id, "start_id": self.start_id,
+                "bar_id": self.bar_id, "prefix_loss": self.prefix_loss}
 
     def train_dataloader(self) -> DataLoader:
         input_dir = os.path.join(self.data_path, self.split_names[0]) if self.split_names else str(self.data_path)

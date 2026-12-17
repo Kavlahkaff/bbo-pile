@@ -40,6 +40,7 @@ from litgpt.utils import (
 from litgpt.parser_config import save_hyperparameters
 
 from chuncked_cross_entropy import chunked_cross_entropy
+from packing import PackedGPT, count_actions, mask_targets
 
 
 def setup(
@@ -198,8 +199,9 @@ def main(
     fabric.seed_everything(seed)  # same seed for every process to init model (FSDP)
 
     t0 = time.perf_counter()
+    packed = getattr(data, "packed", False)
     with fabric.init_module(empty_init=True):
-        model = GPT(config)
+        model = PackedGPT(config) if packed else GPT(config)
 
     initialize_weights(fabric, model, n_layer=config.n_layer, n_embd=config.n_embd)
 
@@ -211,6 +213,9 @@ def main(
     fabric.print(f"Time to instantiate model: {time.perf_counter() - t0:.02f} seconds.")
     fabric.print(f"Total parameters: {num_parameters(model):,}")
 
+    if packed:                                             # the start token comes from the tokenizer, before the model is compiled
+        data.connect(tokenizer=tokenizer, batch_size=train.micro_batch_size, max_seq_length=model.max_seq_length)
+        model.start_id = data.start_id
     model = torch.compile(model)
     model = fabric.setup(model)
 
@@ -255,10 +260,9 @@ def main(
     if loss_weights is not None:
         loss_weights = torch.tensor(loss_weights, dtype=torch.float, device=fabric.device).detach().clone()
 
-    pad_token_id = getattr(data, "pad_token_id", None)
-    mask_until_id = getattr(data, "mask_until_id", None)
-    if pad_token_id is not None or mask_until_id is not None:
-        fabric.print(f"Target masking enabled: pad_token_id={pad_token_id}, mask_until_id={mask_until_id}")
+    masking = data.masking() if hasattr(data, "masking") else {}
+    if any(v is not None for v in masking.values()):
+        fabric.print(f"Target masking enabled: {masking}")
 
     fit(
         fabric=fabric,
@@ -272,8 +276,7 @@ def main(
         train=train,
         eval=eval,
         loss_weights=loss_weights,
-        pad_token_id=pad_token_id,
-        mask_until_id=mask_until_id,
+        masking=masking,
     )
 
     # Save final checkpoint
@@ -298,26 +301,6 @@ def main(
     fabric.print(separator)
 
 
-def mask_targets(
-    input_ids: torch.Tensor,
-    targets: torch.Tensor,
-    pad_token_id: Optional[int] = None,
-    mask_until_id: Optional[int] = None,
-) -> torch.Tensor:
-    """Mask padding tokens and (optionally) everything up to and including `mask_until_id` in input_ids.
-    When `input_ids[:, p] == mask_until_id`, `targets[:, p]` is the first unmasked target (the token right after it)."""
-    if pad_token_id is None and mask_until_id is None:
-        return targets
-    targets = targets.clone()
-    if pad_token_id is not None:
-        targets[targets == pad_token_id] = -100
-    if mask_until_id is not None:
-        seen = (input_ids == mask_until_id).cumsum(dim=1) > 0
-        has = seen[:, -1:]
-        targets = targets.masked_fill(has & ~seen, -100)
-    return targets
-
-
 def fit(
     fabric: L.Fabric,
     devices: int,
@@ -330,8 +313,7 @@ def fit(
     eval: EvalArgs,
     num_nodes: int = 1,
     loss_weights: Optional[torch.Tensor] = None,
-    pad_token_id: Optional[int] = None,
-    mask_until_id: Optional[int] = None,
+    masking: Optional[dict] = None,
 ) -> None:
     model = state["model"]
     optimizer = state["optimizer"]
@@ -339,14 +321,14 @@ def fit(
     if eval.initial_validation:
         val_loss = validate(
             fabric, model, val_dataloader, max_iters=eval.max_iters,
-            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+            loss_weights=loss_weights, masking=masking,
         )
         val_loss = f"{val_loss:.3f}"
     else:
         fabric.print("Verifying settings ...")
         validate(
             fabric, model, val_dataloader, max_iters=2, verbose=False,
-            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+            loss_weights=loss_weights, masking=masking,
         )  # sanity check
         val_loss = "n/a"
 
@@ -375,6 +357,10 @@ def fit(
     total_t0 = time.perf_counter()
 
     warmup_iters = train.warmup_iters(devices, num_nodes, max_iters, train_dataloader)
+    # choices of the optimizers that the model was trained on; counted when the data says what a choice is
+    count = {k: (masking or {}).get(k) for k in ("bar_id", "mask_until_id")}
+    count = count if None not in count.values() else None
+    actions = torch.zeros((), dtype=torch.long, device=fabric.device)
 
     for train_data in train_iterator:
         if state["iter_num"] >= max_iters:
@@ -390,7 +376,10 @@ def fit(
 
         input_ids = train_data[:, 0 : model.max_seq_length].contiguous().long()
         targets = train_data[:, 1 : (model.max_seq_length + 1)].contiguous().long()
-        targets = mask_targets(input_ids, targets, pad_token_id=pad_token_id, mask_until_id=mask_until_id)
+        targets = mask_targets(input_ids, targets, **(masking or {}))
+
+        if count:
+            actions += count_actions(input_ids, targets, **count)
 
         is_accumulating = state["iter_num"] % train.gradient_accumulation_iters(devices, num_nodes) != 0
         with fabric.no_backward_sync(model, enabled=is_accumulating):
@@ -429,6 +418,8 @@ def fit(
                 "total_tokens": (state["iter_num"] * train.micro_batch_size * model.max_seq_length * fabric.world_size),
                 "learning_rate": lr,
             }
+            if count:
+                metrics["action_targets"] = actions.item() * fabric.world_size
             if isinstance(val_loss, float):
                 val_loss = f"{val_loss:.3f}"
             fabric.print(
@@ -448,7 +439,7 @@ def fit(
             t0 = time.perf_counter()
             val_loss = validate(
                 fabric, model, val_dataloader, max_iters=eval.max_iters,
-                loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+                loss_weights=loss_weights, masking=masking,
             )
             val_loss = val_loss.item()
             td = time.perf_counter() - t0
@@ -461,11 +452,14 @@ def fit(
         if train.save_interval is not None and not is_accumulating and state["step_count"] % train.save_interval == 0:
             save_checkpoint(fabric, state, tokenizer_dir, out_dir / f"step-{state['step_count']:08d}" / "lit_model.pth")
 
+    if count:
+        fabric.print(f"Action targets seen: {actions.item() * fabric.world_size:,}")
+
     # Final validation
     if eval.final_validation:
         val_loss = validate(
             fabric, model, val_dataloader, max_iters=eval.max_iters,
-            loss_weights=loss_weights, pad_token_id=pad_token_id, mask_until_id=mask_until_id,
+            loss_weights=loss_weights, masking=masking,
         )
         metrics = {"val_loss": val_loss, "val_ppl": math.exp(val_loss)}
         fabric.log_dict(metrics, step=state["iter_num"])
@@ -480,8 +474,7 @@ def validate(
     max_iters: int,
     verbose: bool = True,
     loss_weights: Optional[torch.Tensor] = None,
-    pad_token_id: Optional[int] = None,
-    mask_until_id: Optional[int] = None,
+    masking: Optional[dict] = None,
 ) -> torch.Tensor:
     fabric.barrier()
     if verbose:
@@ -494,7 +487,7 @@ def validate(
             break
         input_ids = batch[:, 0 : model.max_seq_length].contiguous().long()
         targets = batch[:, 1 : (model.max_seq_length + 1)].contiguous().long()
-        targets = mask_targets(input_ids, targets, pad_token_id=pad_token_id, mask_until_id=mask_until_id)
+        targets = mask_targets(input_ids, targets, **(masking or {}))
         logits = model(input_ids)
         loss = chunked_cross_entropy(logits, targets, weight=loss_weights)
         losses.append(loss)

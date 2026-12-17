@@ -109,3 +109,19 @@ def test_gp_np_analytic_log_ei_and_map():
     # Hvarfner MAP fit (clean & noisy)
     ls, var, nv, ok = gp_np.fit_map(X, y, "m52", (0.02, 4.0), (0.05, 20.0), fit_noise=True, hvarfner_prior=True)
     assert ok and ls.shape == (3,) and np.isfinite(ls).all() and var > 0 and nv > 0
+
+
+def test_long_search_agrees_with_itself_and_short_search_is_unchanged():
+    """The old setting must give the runs of the v3 and v4 corpora; the new one must depend less on its random numbers."""
+    import inspect
+
+    from datagen.optimizers import SEARCH, gp_ucb
+    assert SEARCH["short"] == (8, 256) and inspect.signature(gp_ucb).parameters["search"].default == "short"
+    agree = {"short": [], "long": []}
+    for i in range(12):
+        f = Function("gp", 100_000 + i)
+        X = run("GP", f, 0)[:18]
+        for s in agree:
+            p = [gp_ucb(f"rep{m}", f, X, stop=19, search=s)[18] for m in range(4)]
+            agree[s] += [np.abs(p[a] - p[b]).max() <= 0.01 for a in range(4) for b in range(a)]
+    assert np.mean(agree["long"]) > max(0.8, np.mean(agree["short"]))

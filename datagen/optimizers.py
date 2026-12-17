@@ -11,7 +11,10 @@ from datagen.functions import seed_of
 TRIALS, N_INIT, Q = 50, (5, 10), 1000
 OPTIMIZERS = {"GP": "m32", "NM": "nm", "RS": "rs"}                # tag -> label used in the random seeds
 WINNER = {"gp": "GP", "rosen": "NM", "sector": "NM", "powers": "NM", "ellipsoid": "NM", "fourier": "GP"}   # checked by datagen.check_corpus
-BETA, LS_BOUNDS, OS_BOUNDS, RESTARTS, RAW = 4.0, (0.02, 2.0), (0.05, 20.0), 8, 256
+BETA, LS_BOUNDS, OS_BOUNDS = 4.0, (0.02, 2.0), (0.05, 20.0)
+# Search for the GP's next point: (restarts, raw samples). Two runs on the same history agree (within 10 grid steps) in 58% of the
+# cases at proposal 10 with "short" and in 95% with "long". The v3 and v4 corpora use "short", v5 uses "long".
+SEARCH = {"short": (8, 256), "long": (32, 8192)}
 
 
 def snap(x):
@@ -29,7 +32,7 @@ def random_search(key, f, X):
     return snap(np.vstack([X, r.uniform(size=(TRIALS - len(X), 2))]))
 
 
-def gp_ucb(key, f, X, stop=TRIALS, warped=False):
+def gp_ucb(key, f, X, stop=TRIALS, warped=False, search="short"):
     """GP-UCB (Matern-3/2, beta 4), hyperparameters refitted by maximum likelihood at every step, until `stop` points.
     With warped=True, applies monotone rank-Gaussian (quantile probit) output warping before fitting."""
     fallback = np.random.default_rng(seed_of("fallback", key))
@@ -43,7 +46,7 @@ def gp_ucb(key, f, X, stop=TRIALS, warped=False):
         z = (z - z.mean()) / max(z.std(ddof=1), 1e-9)
         try:
             ls, var, _ = gp_np.fit_mle(X, z, "m32", LS_BOUNDS, OS_BOUNDS, noise=1e-6)
-            x, _ = gp_np.propose_ucb(gp_np.GP(X, z, "m32", ls, var, 1e-6), BETA, RESTARTS, RAW,
+            x, _ = gp_np.propose_ucb(gp_np.GP(X, z, "m32", ls, var, 1e-6), BETA, *SEARCH[search],
                                      np.random.default_rng(seed_of(key, len(X))))
         except (np.linalg.LinAlgError, ValueError, FloatingPointError):
             x = fallback.uniform(size=2)
@@ -125,12 +128,12 @@ def nelder_mead(key, f, X, size=0.1, signs=None, dedup=False):
     return np.vstack(pts)[:TRIALS]
 
 
-def run(tag, fn, seed, nm_dedup=False, gp_warped=False):
+def run(tag, fn, seed, nm_dedup=False, gp_warped=False, gp_search="short"):
     """Points (TRIALS x 2) of optimizer `tag` on function fn."""
     key = f"{fn.family}-{fn.i}|{seed}|{OPTIMIZERS[tag]}"
     X0 = initial_design(fn.i, seed)
     if tag == "GP":
-        X = gp_ucb(key, fn, X0, warped=gp_warped)
+        X = gp_ucb(key, fn, X0, warped=gp_warped, search=gp_search)
     elif tag == "NM":
         X = nelder_mead(key, fn, X0, dedup=nm_dedup)
     elif tag == "RS":

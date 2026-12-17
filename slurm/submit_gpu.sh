@@ -1,6 +1,6 @@
 #!/bin/bash
 # Capella login node, repo root, after prepare: train -> rollouts. A run that has results (or was submitted) is skipped, so
-# nothing is overwritten. DRY=1 only lists. RUNS="log_marker qwen3_5M 2.4B 5e-3 0;..." selects runs.
+# nothing is overwritten. Rollouts start when the training job ends for any reason and stop at once if it left no final model. DRY=1 only lists. RUNS="log_marker qwen3_5M 2.4B 5e-3 0;..." selects runs.
 set -euo pipefail
 [[ -f slurm/train.sbatch ]] || { echo "run from the repo root" >&2; exit 1; }
 source slurm/variants.sh
@@ -32,15 +32,17 @@ sys.exit(share < 0.9)
 PY
     checked+=" $NAME "
   fi
+  # hours per 1B tokens (December logs: 5M 0.37, 30M 0.70, 80M 0.85), with half as much again plus 1 h as a margin
   case "$MODEL" in
-    qwen3_80M) limit=08:00:00; def_rtime=04:00:00 ;;    # 30M needs 1.75 h, 80M an estimated 4-5 h
-    qwen3_30M) limit=04:00:00; def_rtime=02:00:00 ;;
-    *)         limit=04:00:00; def_rtime=01:00:00 ;;
+    qwen3_80M) rate=0.85; def_rtime=04:00:00 ;;
+    qwen3_30M) rate=0.70; def_rtime=02:00:00 ;;
+    *)         rate=0.37; def_rtime=01:00:00 ;;
   esac
+  limit=${TRAIN_TIME:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); printf "%02d:00:00", int(t * u * r * 1.5 + 1.999) }')}
   rtime=${ROLLOUT_TIME:-$def_rtime}
   if [[ ${DRY:-0} == 1 ]]; then echo "would submit $RUN (${SBATCH_ARGS[*]} train=$limit rollouts=$rtime)"; continue; fi
   mkdir -p "$WORK/submitted"; mkdir "$WORK/submitted/$RUN"       # blocks a second submission
   t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="sel-train-$RUN" slurm/train.sbatch </dev/null); t=${t%%;*}
-  b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="sel-rollouts-$RUN" --kill-on-invalid-dep=yes --dependency=afterok:"$t" slurm/rollouts.sbatch </dev/null); b=${b%%;*}
+  b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="sel-rollouts-$RUN" --dependency=afterany:"$t" slurm/rollouts.sbatch </dev/null); b=${b%%;*}
   echo "$RUN: train=$t rollouts=$b"
 done < <(runs)

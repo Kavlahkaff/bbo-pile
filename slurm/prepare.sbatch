@@ -9,8 +9,10 @@
 #SBATCH --output=logs/%x-%j.out
 # Barnard. Export -> tokenizer + checks -> litdata chunks, all under $WORK.
 source slurm/common.sh cpu
-EXP=$WORK/export/$NAME
+EXP=$EXPORT
+if [[ -f $EXP/manifest.json ]]; then echo "lines exist: $EXP"; else
 python generate_training_data/compile_traces.py --corpus "$CORPUS" --output_path "$EXP" "${COMPILE_ARGS[@]}" --workers "$SLURM_CPUS_PER_TASK"
+fi
 if [[ ! -f $TOK/tokenizer.model ]]; then
   # vocabulary = symbols + characters
   head -n 50000 "$EXP/train.txt" > "$WORK/tok_sample_$NAME.txt"

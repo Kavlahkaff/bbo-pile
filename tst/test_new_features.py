@@ -8,15 +8,8 @@ from datagen.generate import BASE, N_TEST, N_VAL
 
 def test_mask_targets_alignment():
     torch = pytest.importorskip("torch")
-    # Extract mask_targets without importing lightning/litgpt at module top level
-    import ast
-    from pathlib import Path
-    src = Path("open_optformer/training/pretrain.py").read_text()
-    tree = ast.parse(src)
-    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "mask_targets")
-    ns = {"torch": torch, "Optional": __import__("typing").Optional}
-    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<pretrain>", "exec"), ns)
-    mask_targets = ns["mask_targets"]
+    pytest.importorskip("litgpt")
+    from open_optformer.training.packing import mask_targets
 
     # seq = [10, 11, 12, INIT(99), k0(42), comma(5), k1(77), PAD(2), PAD(2)]
     seq = torch.tensor([
@@ -29,27 +22,6 @@ def test_mask_targets_alignment():
     assert masked[0].tolist() == [-100, -100, -100, 42, 5, 77, -100, -100]
     # Row 1: INIT is at inp[1], so tgt[1] = 88 (k0) must be first unmasked
     assert masked[1].tolist() == [-100, 88, 5, 33, -100, -100, -100, -100]
-
-
-def test_instance_winners_per_fid():
-    # Verify per-fid winner logic directly
-    from collections import defaultdict
-
-    def instance_winners(records):
-        by = defaultdict(lambda: defaultdict(list))
-        for t in records:
-            if t["opt"] in ("GP", "NM"):
-                by[t["fid"]][t["opt"]].append(float(np.mean(t["lr"])))
-        return {fid: ("GP" if np.mean(o["GP"]) < np.mean(o["NM"]) else "NM") for fid, o in by.items()}
-
-    recs = [
-        {"fid": "gp-1", "opt": "GP", "lr": [-2.0, -2.2]},
-        {"fid": "gp-1", "opt": "NM", "lr": [-1.0, -1.2]},
-        {"fid": "gp-2", "opt": "GP", "lr": [-1.1, -1.1]},
-        {"fid": "gp-2", "opt": "NM", "lr": [-2.5, -2.5]},  # NM wins on this GP instance
-    ]
-    w = instance_winners(recs)
-    assert w == {"gp-1": "GP", "gp-2": "NM"}
 
 
 def test_val_split_disjoint_from_test_and_excludes_held_out():
@@ -89,7 +61,7 @@ def test_generate_configs_with_masking(tmp_path):
         base_path=str(tmp_path), version="selection_v1", tokenizer_version=None,
         dataset="ALL_BEST_log_noUNK_marker_clean", models=["qwen3_30M"], tokens=["2.4B"],
         lrs=["1e-3"], bsz=[48], seeds=[0], vocab_size=1047, max_seq_length=384,
-        pad_token_id=2, mask_until_token="INIT", warmup=0.1, min_tokens_per_param=0,
+        pad_token_id=2, mask_until_token="INIT", packed=True, prefix_loss="last", warmup=0.1, min_tokens_per_param=0,
         initial_checkpoint_dir=None, wandb_project=None, run_prefix="test_", out_dir=str(tmp_path / "cfg"),
     )
     generate_configs(args)

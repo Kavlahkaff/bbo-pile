@@ -8,7 +8,7 @@ Checks for the tokenizer (supports both legacy 2D and Stage-1 multi-dimensional 
     - real train tokens, block tokens per epoch, and non-pad fraction per export
 
     python generate_training_data/check_tokenizer.py --tokenizer_dir tok --symbols tokenizer_symbols_stage1.txt \
-        --exports exp/stage1_hybrid exp/stage1_noprefix --max_seq_length 1536
+        --exports exp/stage1 exp/stage1_noprefix --max_seq_length 1536
 """
 import argparse
 import json

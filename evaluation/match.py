@@ -74,12 +74,12 @@ def key_of(fn, seed, rep, opt):
     return f"{fn.fid}|{seed}-rep{rep}|{OPTIMIZERS[opt]}"
 
 
-def teacher_run(opt, fn, seed, rep, nm_dedup=False):
+def teacher_run(opt, fn, seed, rep, nm_dedup=False, gp_search="short"):
     key = key_of(fn, seed, rep, opt)
     X0 = initial_design(fn.i, seed)
     if opt == "NM":
         return nelder_mead(key, fn, X0, dedup=nm_dedup)
-    return {"GP": gp_ucb, "RS": random_search}[opt](key, fn, X0)
+    return gp_ucb(key, fn, X0, search=gp_search) if opt == "GP" else random_search(key, fn, X0)
 
 
 def nm_next(fn, seed, rep, X, n, draw, dedup=False):
@@ -105,14 +105,15 @@ def histories():
 def teacher_function(job):
     fam, i, seed, M = job[:4]
     nm_dedup = job[4] if len(job) > 4 else False
+    gp_search = job[5] if len(job) > 5 else "short"
     fn = Function(fam, i)
     n0 = len(initial_design(i, seed))
-    X = {o: [teacher_run(o, fn, seed, m, nm_dedup=nm_dedup) for m in range(M)] for o in OPTIMIZERS}
+    X = {o: [teacher_run(o, fn, seed, m, nm_dedup=nm_dedup, gp_search=gp_search) for m in range(M)] for o in OPTIMIZERS}
     nxt = {}
     for h, k in histories():
         n = n0 + k - 1
         H = X["NM" if h == "init" else h][0]
-        g = [gp_ucb(f"next|{fn.fid}|{seed}|{h}|{k}|{m}", fn, H[:n], stop=n + 1)[n] for m in range(M)]
+        g = [gp_ucb(f"next|{fn.fid}|{seed}|{h}|{k}|{m}", fn, H[:n], stop=n + 1, search=gp_search)[n] for m in range(M)]
         r = np.random.default_rng(seed_of("rs-next", fn.fid, seed, h, k)).uniform(size=(M, 2))
         d = {"GP": grid(g), "RS": grid(r)}
         if h != "GP":
@@ -130,7 +131,7 @@ def cmd_teachers(a):
     if out.exists():
         done = {d["fid"]: d["M"] for d in lines(out)}
         assert set(done.values()) <= {a.reps}, "existing file has another number of runs; use a new --output"
-    jobs = [(fam, BASE + j, 0, a.reps, a.nm_dedup) for j in range(a.functions) for fam in a.families
+    jobs = [(fam, BASE + j, 0, a.reps, a.nm_dedup, a.gp_search) for j in range(a.functions) for fam in a.families
             if f"{fam}-{BASE + j}" not in done]
     print(f"{len(jobs)} functions to run, {len(done)} done", flush=True)
     t0 = time.time()
@@ -455,6 +456,7 @@ def main(argv=None):
     p.add_argument("--functions", type=int, default=100, help="test functions per family")
     p.add_argument("--families", nargs="+", default=list(FAMILIES_V3), choices=FAMILIES, help="families to evaluate")
     p.add_argument("--nm_dedup", action="store_true", help="match deduplicated Nelder-Mead (v4)")
+    p.add_argument("--gp_search", choices=["short", "long"], default="short", help="as in the training corpus")
     p.add_argument("--reps", type=int, default=16, help="runs / draws per arm (even)")
     p.add_argument("--workers", type=int, default=os.cpu_count())
     p.add_argument("--output", required=True)

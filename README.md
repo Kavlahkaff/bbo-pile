@@ -18,8 +18,8 @@ Autoregressive Qwen3-style transformers (based on [bbo-pile](https://github.com/
   - **Dimensions & Budgets:** `d ∈ {2, 4, 6}` with `T ∈ {50, 75, 100}` (`340–1,500` tokens/trajectory, noise-free Stage-1A), evaluated strictly zero-shot on all **24 official BBOB functions** (`ioh`).
 - **Prompt Encoding & Training Hygiene:**
   - **`log_tokens` + exact inference-matched prefix augmentation:** Keeps all trials on a single comparable monotone log scale (`0` = best, `999` = worst; verified superior to `causal_log` on NM) while removing train-vs-inference `min(y_init)` distribution shift.
-  - **`INIT` marker + padded single-trajectory blocks + post-`INIT` loss masking:** Zero cross-trajectory bleed and focused gradient signal on proposed actions.
-  - **Multi-seed `BEST` labeling:** Run `3–5` seeds per function on Barnard (`< 4h` wall-clock on 312 cores) and use hybrid family-prior / high-margin multi-seed `BEST` labeling to eliminate single-seed Winner's Curse.
+  - **`INIT` marker + packed blocks + post-`INIT` loss masking:** several whole runs per block, with attention and positions separate for every run (`open_optformer/training/packing.py`), so there is almost no padding and no cross-trajectory bleed.
+  - **`BEST` label:** always the winner of the function family, from the train functions only. Per-function labels made selection worse in all five comparisons (`REPORT.md`, section 4.3).
 
 ## Repository Layout
 
@@ -29,7 +29,7 @@ Autoregressive Qwen3-style transformers (based on [bbo-pile](https://github.com/
 | `datagen/` | Pure-NumPy GP engine (`gp_np.py`: MAP, Hvarfner prior, Yeo-Johnson, analytic `LogEI`, Cholesky), deterministic SHA-256 seeding (`seed_of`), bootstrap CIs (`check_corpus.py`), and baseline 2D corpus utilities (to be extended for Stage 1). |
 | `generate_training_data/` | Export trajectories + inference-matched prefixes (`compile_traces.py`), SentencePiece tokenizer training/checks (`train_tokenizer.py`, `check_tokenizer.py`), and padded LitData packing (`preprocess_data.py`). |
 | `open_optformer/` | Prompt serialization (`history.py`: `History`, `log_tokens`, `INIT`) and LitGPT/Lightning Fabric pretraining loop (`training/`). |
-| `evaluation/` | Shared prompt builder (`prompt.py`), closed-loop GPU rollouts (`rollout.py`), paired bootstrap reporting (`analyze.py`, `compare.py`), and sampling-distribution diagnostics (`match.py`). |
+| `evaluation/` | GP imitation diagnosis (`diagnose_gp.py`), Shared prompt builder (`prompt.py`), closed-loop GPU rollouts (`rollout.py`), paired bootstrap reporting (`analyze.py`, `compare.py`), and sampling-distribution diagnostics (`match.py`). |
 | `configs/` | Qwen3 5M / 30M / 80M templates and config generator (`generate_configs.py`). |
 | `slurm/` | Barnard (CPU) and Capella (GPU) SLURM scripts (`env.sh`, `variants.sh`, `submit_probe.sh`, `submit_cpu.sh`, `submit_prepare.sh`, `submit_gpu.sh`, `submit_analyze.sh`, `submit_match.sh`, `submit_temp.sh`). |
 | `tst/` | Unit and end-to-end smoke test suite (`python -m pytest -q tst/`). |

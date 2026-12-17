@@ -6,10 +6,16 @@ SBATCH_ARGS=(--account="$SLURM_ACCOUNT")
 if [[ -n $SLURM_PARTITION ]]; then SBATCH_ARGS+=(--partition="$SLURM_PARTITION"); fi
 if [[ -n $SLURM_QOS ]]; then SBATCH_ARGS+=(--qos="$SLURM_QOS"); fi
 
-WORK=${WORK:-/data/horse/ws/luth474h-fmbo/optimizer_selection_v4}
+CORPUS_VERSION=${CORPUS_VERSION:-v3}   # v3: corpus of November; v4: NM without repeated points, fourier held out;
+                                       # v5: v4 with a long search in the GP teacher
+WORK=${WORK:-/data/horse/ws/luth474h-fmbo/optimizer_selection_$CORPUS_VERSION}
+if [[ $CORPUS_VERSION == v3 ]]; then
+  NM_DEDUP=${NM_DEDUP:-0} FAMILIES=${FAMILIES:-"gp rosen sector powers ellipsoid"}
+else
+  NM_DEDUP=${NM_DEDUP:-1} FAMILIES=${FAMILIES:-"gp rosen sector powers ellipsoid fourier"}
+fi
+if [[ $CORPUS_VERSION == v5 ]]; then GP_SEARCH=${GP_SEARCH:-long}; else GP_SEARCH=${GP_SEARCH:-short}; fi
 CORPUS=${CORPUS:-$WORK/corpus}
-NM_DEDUP=${NM_DEDUP:-1}
-FAMILIES=${FAMILIES:-"gp rosen sector powers ellipsoid fourier"}
 MODULES_CPU=${MODULES_CPU:-"release/2026 GCCcore/14.2.0 Python/3.13.1"}
 MODULES_GPU=${MODULES_GPU:-"release/25.06 GCCcore/13.3.0 Python/3.12.3 CUDA/13.0.0"}
 VENV_CPU=${VENV_CPU:-/data/horse/ws/luth474h-fmbo/bbo-pile/.venv-datagen}
@@ -18,18 +24,20 @@ WANDB_ENV_FILE=${WANDB_ENV_FILE:-${REPO:-$PWD}/.env.wandb}
 TRAIN_FUNCS=${TRAIN_FUNCS:-99996}
 GP_WARPED=${GP_WARPED:-0}
 
-# experiment; normally set by slurm/variants.sh
-MARKER=${MARKER:-1}                    # 1: INIT marker at the end of the initial design
-INCLUDE_INIT_PREFIX=${INCLUDE_INIT_PREFIX:-1}
-N_PREFIXES=${N_PREFIXES:-2}
-BEST_MODE=${BEST_MODE:-family}         # family | instance
-PAD_TO_BLOCK=${PAD_TO_BLOCK:-1}        # 1: right-pad each sequence to BLOCK_SIZE (no cross-trajectory bleed)
-MAX_SEQ_LENGTH=${MAX_SEQ_LENGTH:-384}
+# experiment; set by slurm/variants.sh. Empty values are meaningful, so nothing here may replace an empty value by a default.
+MARKER=${MARKER-1}                     # 1: INIT marker at the end of the initial design
+INCLUDE_INIT_PREFIX=${INCLUDE_INIT_PREFIX-0}
+N_PREFIXES=${N_PREFIXES-0}
+MAX_SEQ_LENGTH=${MAX_SEQ_LENGTH:-1024}
 BLOCK_SIZE=${BLOCK_SIZE:-$((MAX_SEQ_LENGTH + 1))}
-BSZ=${BSZ:-48}
-PAD_TOKEN_ID=${PAD_TOKEN_ID:-2}
-MASK_UNTIL_TOKEN=${MASK_UNTIL_TOKEN:-INIT}
-NAME_SUFFIX=${NAME_SUFFIX:-_clean}
+BSZ=${BSZ:-16}
+PAD_TOKEN_ID=${PAD_TOKEN_ID-}          # empty: no padding in the data
+MASK_UNTIL_TOKEN=${MASK_UNTIL_TOKEN-}  # empty: loss on every token
+PACK=${PACK:-0}                        # 1: several whole runs per block
+PREFIX_LOSS=${PREFIX_LOSS:-all}        # last: prefix lines have a loss on their last point only (packed data)
+NAME_SUFFIX=${NAME_SUFFIX-}            # of the tokenized data
+EXPORT_SUFFIX=${EXPORT_SUFFIX-}        # of the text lines, which several data sets can share
+RUN_SUFFIX=${RUN_SUFFIX-}              # of the model, when only the training differs
 MODEL=${MODEL:-qwen3_30M}
 TOKENS=${TOKENS:-2.4B}
 LR=${LR:-1e-3}
@@ -45,14 +53,15 @@ TOK=$WORK/tokenizer_marker
 SYMBOLS=generate_training_data/tokenizer_symbols_marker.txt
 VOCAB_FILE=generate_training_data/vocab_size_marker.txt
 MARKER_ARG=(); [[ $MARKER == 1 ]] && MARKER_ARG=(--marker)
-COMPILE_ARGS=("${MARKER_ARG[@]}" --best_mode "$BEST_MODE")
+COMPILE_ARGS=("${MARKER_ARG[@]}" --max_seq_length "$MAX_SEQ_LENGTH")
 if [[ $INCLUDE_INIT_PREFIX == 1 ]]; then COMPILE_ARGS+=(--include_init_prefix); fi
 if [[ $N_PREFIXES != 0 ]]; then COMPILE_ARGS+=(--n_prefixes "$N_PREFIXES"); fi
 PREPROCESS_ARGS=(--block_size "$BLOCK_SIZE")
-if [[ $PAD_TO_BLOCK == 1 ]]; then PREPROCESS_ARGS+=(--pad_to_block); fi
+if [[ $PACK == 1 ]]; then PREPROCESS_ARGS+=(--pack); elif [[ -n $PAD_TOKEN_ID ]]; then PREPROCESS_ARGS+=(--pad_to_block); fi
 TRAIN_EXTRA_ARGS=()
 if [[ -n $PAD_TOKEN_ID ]]; then TRAIN_EXTRA_ARGS+=(--pad_token_id "$PAD_TOKEN_ID"); fi
 if [[ -n $MASK_UNTIL_TOKEN ]]; then TRAIN_EXTRA_ARGS+=(--mask_until_token "$MASK_UNTIL_TOKEN"); fi
+if [[ $PACK == 1 ]]; then TRAIN_EXTRA_ARGS+=(--packed --prefix_loss "$PREFIX_LOSS"); fi
 NM_DEDUP_ARG=(); [[ $NM_DEDUP == 1 ]] && NM_DEDUP_ARG=(--nm_dedup)
 GP_WARPED_ARG=(); [[ $GP_WARPED == 1 ]] && GP_WARPED_ARG=(--gp_warped)
 TEMP_SCHED_ARGS=()
@@ -61,7 +70,8 @@ if [[ $TEMP_SWITCH != 0 && -n $TEMP_FIRST ]]; then
 fi
 
 DATA=$WORK/tokenized_dataset/selection_v1/$NAME
-RUN=${NAME}_${MODEL}_${TOKENS}
+EXPORT=$WORK/export/ALL_BEST_log_noUNK_marker$EXPORT_SUFFIX
+RUN=${NAME}${RUN_SUFFIX}_${MODEL}_${TOKENS}
 if [[ $LR != 5e-3 ]]; then RUN+=_lr$LR; fi
 if [[ $MODEL_SEED != 0 ]]; then RUN+=_s$MODEL_SEED; fi
 CKPT=$WORK/checkpoints/selection_v1/$RUN

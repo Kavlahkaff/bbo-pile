@@ -7,17 +7,15 @@
 #SBATCH --mem=128G
 #SBATCH --time=08:00:00
 #SBATCH --output=logs/%x-%j.out
-# Barnard. Stage-1 export (stage1_hybrid + stage1_noprefix) -> tokenizer (vocab=1048, 500 lines) -> checks -> LitData.
+# Barnard. Stage-1 export (stage1 + stage1_noprefix) -> tokenizer (vocab=1048, 500 lines) -> checks -> LitData.
 export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
 export CORPUS=${CORPUS:-$WORK/corpus}
+export MAX_SEQ_LENGTH=${MAX_SEQ_LENGTH:-1536}              # before env.sh, which has the 2D default
+export BLOCK_SIZE=${BLOCK_SIZE:-$((MAX_SEQ_LENGTH + 1))}
 source slurm/common.sh cpu
 
-MAX_SEQ_LENGTH=${MAX_SEQ_LENGTH:-1536}
-BLOCK_SIZE=${BLOCK_SIZE:-$((MAX_SEQ_LENGTH + 1))}
-BEST_MODE=${BEST_MODE:-hybrid}
-BEST_MARGIN=${BEST_MARGIN:-0.20}
 TOK_SAMPLE_LINES=${TOK_SAMPLE_LINES:-500}
-PREPARE_VARIANTS=${PREPARE_VARIANTS:-"stage1_hybrid stage1_noprefix"}
+PREPARE_VARIANTS=${PREPARE_VARIANTS:-"stage1 stage1_noprefix"}
 
 TOK=$WORK/tokenizer_stage1
 SYMBOLS=generate_training_data/tokenizer_symbols_stage1.txt
@@ -29,14 +27,11 @@ for variant in $PREPARE_VARIANTS; do
   EXP=$WORK/export/$variant
   EXPORT_DIRS+=("$EXP")
   case "$variant" in
-    stage1_hybrid)
-      VAR_ARGS=(--marker --best_mode "$BEST_MODE" --best_margin "$BEST_MARGIN" --include_init_prefix --n_prefixes 2)
+    stage1)
+      VAR_ARGS=(--marker --include_init_prefix --n_prefixes 2)
       ;;
     stage1_noprefix)
-      VAR_ARGS=(--marker --best_mode "$BEST_MODE" --best_margin "$BEST_MARGIN" --n_prefixes 0)
-      ;;
-    stage1_family)
-      VAR_ARGS=(--marker --best_mode family --include_init_prefix --n_prefixes 2)
+      VAR_ARGS=(--marker --n_prefixes 0)
       ;;
     *)
       echo "[FATAL] unknown Stage-1 prepare variant: $variant" >&2
@@ -86,7 +81,7 @@ for variant in $PREPARE_VARIANTS; do
     --output_path "$DATA_OUT" \
     --tokenizer_dir "$TOK" \
     --block_size "$BLOCK_SIZE" \
-    --pad_to_block \
+    --pack \
     --pad_id 2 \
     --num_workers 4
   for s in train valid; do
@@ -97,4 +92,4 @@ done
 echo "=== Stage-1 prepare complete ==="
 echo "Tokenizer : $TOK (vocab_size=$VOCAB_SIZE)"
 echo "Datasets  : $WORK/tokenized_dataset/stage1_v1/{${PREPARE_VARIANTS// /,}}"
-echo "Capella GPU reminder: set TOKENS=4.8B explicitly (0.52 epoch on stage1_hybrid; 2.07 epochs on stage1_noprefix)."
+echo "Tokens per pass over the data: see \"tokens per pass\" above; use it to choose TOKENS for the training."

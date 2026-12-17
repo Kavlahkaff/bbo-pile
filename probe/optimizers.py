@@ -24,6 +24,7 @@ from scipy.stats import qmc
 
 from datagen import gp_np
 from datagen.functions import seed_of
+from datagen.optimizers import SEARCH
 from probe import DEFAULT_Q
 from probe.landscapes import ProbeFunction
 
@@ -153,8 +154,11 @@ class _Evaluator:
         return vo
 
 
-def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = False):
-    """Matérn-5/2 MAP GP with Hvarfner sqrt(d) lengthscale prior and analytic LogEI."""
+def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = False, search: str = "long"):
+    """Matérn-5/2 MAP GP with Hvarfner sqrt(d) lengthscale prior and analytic LogEI.
+
+    search="short" is the setting of the probes P1-P7. Two runs on the same history then agree (within 10 grid steps) in only 51% of
+    the cases at proposal 10 in 2D, against 90% with "long", which also finds better points (-0.09 in mean log regret)."""
     d = ev.fn.dim
     ls_bounds = (0.01 * math.sqrt(d), 10.0 * math.sqrt(d))
     os_bounds = (0.05, 20.0)
@@ -170,8 +174,10 @@ def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = Fals
             )
             gp = gp_np.GP(X, z, "m52", ls, var, noise)
             best_z = float(gp.predict(X)[0].max()) if fit_noise else float(z.max())
-            raw_n = 256 if d <= 4 else 512
-            restarts = 6 if d <= 6 else 4
+            if search == "long":
+                restarts, raw_n = SEARCH["long"]
+            else:
+                restarts, raw_n = 6 if d <= 6 else 4, 256 if d <= 4 else 512
             x, _ = gp_np.propose_log_ei(gp, best_z, restarts, raw_n, rng)
         except Exception:
             x = ev.fn.sample_uniform(1, fallback)[0]
@@ -348,6 +354,7 @@ def run_optimizer(
     budget: int,
     seed: int,
     snap_grid: bool = True,
+    gp_search: str = "long",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Run optimizer `opt_name` on `fn` starting from shared `X0`. Returns (X, y_obs, y_clean, elapsed_ms)."""
     warmup_imports()
@@ -356,11 +363,11 @@ def run_optimizer(
     ev = _Evaluator(fn, X0, budget, seed, snap_grid=snap_grid, dedup=True)
     try:
         if opt_name == "GP_YJ_LOGEI":
-            _run_gp(ev, key, warped="yj", fit_noise=False)
+            _run_gp(ev, key, warped="yj", fit_noise=False, search=gp_search)
         elif opt_name == "GP_LOGEI":
-            _run_gp(ev, key, warped="none", fit_noise=False)
+            _run_gp(ev, key, warped="none", fit_noise=False, search=gp_search)
         elif opt_name == "GP_NOISY_LOGEI":
-            _run_gp(ev, key, warped="yj", fit_noise=True)
+            _run_gp(ev, key, warped="yj", fit_noise=True, search=gp_search)
         elif opt_name == "TURBO":
             _run_turbo(ev, key)
         elif opt_name == "BOBYQA":

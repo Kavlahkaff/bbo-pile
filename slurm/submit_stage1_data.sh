@@ -1,5 +1,5 @@
 #!/bin/bash
-# Barnard login node, repo root: Stage-1 generate -> check -> prepare (stage1_hybrid + stage1_noprefix).
+# Barnard login node, repo root: Stage-1 generate -> check -> prepare (stage1 + stage1_noprefix).
 # Uses an isolated workspace ($WORK) so legacy v3/v4 runs are never touched.
 #
 # Examples:
@@ -27,12 +27,10 @@ fi
 export CORPUS=${CORPUS:-$WORK/corpus}
 export SEEDS_TRAIN=${SEEDS_TRAIN:-3}
 export SEEDS_EVAL=${SEEDS_EVAL:-3}
-export BEST_MODE=${BEST_MODE:-hybrid}
-export BEST_MARGIN=${BEST_MARGIN:-0.20}
 export MAX_SEQ_LENGTH=${MAX_SEQ_LENGTH:-1536}
 export BLOCK_SIZE=${BLOCK_SIZE:-$((MAX_SEQ_LENGTH + 1))}
 export TOK_SAMPLE_LINES=${TOK_SAMPLE_LINES:-500}
-export PREPARE_VARIANTS=${PREPARE_VARIANTS:-"stage1_hybrid stage1_noprefix"}
+export PREPARE_VARIANTS=${PREPARE_VARIANTS:-"stage1 stage1_noprefix"}
 
 source slurm/env.sh
 
@@ -42,7 +40,6 @@ echo "  CORPUS           = $CORPUS"
 echo "  SMOKE            = ${SMOKE:-0}"
 echo "  N_TASKS          = $N_TASKS (array 0-$((N_TASKS - 1)))"
 echo "  SEEDS_TRAIN/EVAL = $SEEDS_TRAIN / $SEEDS_EVAL"
-echo "  BEST_MODE/MARGIN = $BEST_MODE / $BEST_MARGIN"
 echo "  MAX_SEQ_LENGTH   = $MAX_SEQ_LENGTH (BLOCK_SIZE=$BLOCK_SIZE, vocab=$(cat generate_training_data/vocab_size_stage1.txt))"
 echo "  TOK_SAMPLE_LINES = $TOK_SAMPLE_LINES"
 echo "  PREPARE_VARIANTS = $PREPARE_VARIANTS"
@@ -53,7 +50,6 @@ if [[ ${DRY:-0} == 1 ]]; then
   echo "  1) sbatch --export=ALL ${SBATCH_ARGS[*]} --array=0-$((N_TASKS - 1)) --time=$GEN_TIME slurm/stage1_generate.sbatch"
   echo "  2) sbatch --export=ALL ${SBATCH_ARGS[*]} --time=$CHK_TIME --dependency=afterok:<gen> slurm/stage1_check.sbatch"
   echo "  3) sbatch --export=ALL ${SBATCH_ARGS[*]} --time=$PREP_TIME --dependency=afterok:<chk> slurm/stage1_prepare.sbatch"
-  echo "[NOTE] For Capella GPU pretraining, set TOKENS=4.8B explicitly (0.52 epoch on stage1_hybrid; 2.07 epochs on stage1_noprefix). Do NOT rely on slurm/env.sh's 2.4B default."
   exit 0
 fi
 
@@ -65,4 +61,4 @@ p=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$PREP_TIME" --kil
 p=${p%%;*}
 
 echo "Submitted Stage-1 pipeline: generate=$g -> check=$c -> prepare=$p"
-echo "Next on Capella (after multi-D rollout.py is ready): use TOKENS=4.8B explicitly (0.52 ep on stage1_hybrid, 2.07 ep on stage1_noprefix; do not use env.sh's 2.4B default)."
+echo "Next on Capella, after multi-D rollout.py is ready: choose TOKENS from the tokens per pass that the prepare job prints."

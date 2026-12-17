@@ -1,14 +1,11 @@
 """Export corpus trajectories to text lines (train.txt, valid.txt). Test functions are never exported.
 
-    python generate_training_data/compile_traces.py --corpus CORPUS --output_path exp/stage1_hybrid \
-        --marker --best_mode hybrid --best_margin 0.20 --include_init_prefix --n_prefixes 2 --max_seq_length 1536
+    python generate_training_data/compile_traces.py --corpus CORPUS --output_path exp/stage1 \
+        --marker --include_init_prefix --n_prefixes 2 --max_seq_length 1536
 
 One line per trajectory: search-space:{...}...{...},algorithm:<tag>,history:x0,...,x{d-1}*y|...
-Lines: every optimizer under its own tag, plus a copy of the selected winner under BEST:
-  --best_mode family           empirical (dim, family) winner (or legacy WINNER[family] on 2D v3/v4 corpora)
-  --best_mode instance         per-function winner by mean log regret averaged over seeds
-  --best_mode hybrid           per-function winner when (runner_up - best) >= --best_margin, else train (dim, family) winner
-  --best_mode instance_margin  per-function winner when (runner_up - best) >= --best_margin, else no BEST line
+Lines: every optimizer under its own tag, plus a copy of the family winner's run under BEST. The winner of a (dim, family)
+is the optimizer with the lowest mean log regret over the train functions; its lead over the runner-up is in manifest.json.
 --marker writes the end of the initial design (INIT) into every line.
 --include_init_prefix / --n_prefixes add exact inference-matched prefix lines `prompt(y[:m]) + k[m]`
 for train trajectories so the model trains on online-normalized prefixes (min(y[:m]) == 0, zero future leakage).
@@ -31,7 +28,6 @@ from datagen.optimizers import WINNER  # noqa: E402
 from evaluation.prompt import make_history  # noqa: E402
 
 FILES = {"train": "train", "val": "valid"}
-STAGE1_COMPETING_OPTS = ("GP", "BOBYQA", "TURBO", "NM")
 
 
 def _record_dim(t: dict[str, Any]) -> int:
@@ -45,13 +41,13 @@ def _record_dim(t: dict[str, Any]) -> int:
 def tags(t: dict[str, Any], winner: str | None = None) -> list[str]:
     """Return prompt algorithm tags for record `t`.
 
-    winner=None falls back to legacy WINNER[family]; winner="" suppresses the BEST line.
+    winner=None uses WINNER[family] of the 2D v3/v4 corpora.
     """
     if winner is None:
         w = WINNER[t["family"]]
     else:
         w = winner
-    return [t["opt"]] + (["BEST"] if (w and t["opt"] == w) else [])
+    return [t["opt"]] + (["BEST"] if t["opt"] == w else [])
 
 
 def prefix_line(tag: str, k, y, m: int, n_init: int | None, dim: int | None = None) -> str:
@@ -85,143 +81,51 @@ def lines_of(t: dict[str, Any], a, winner: str | None = None) -> list[str]:
     return out
 
 
-def instance_winners(records: list[dict[str, Any]]) -> dict[str, str]:
-    """Legacy 2D per-fid winner between GP and NM by mean log regret averaged over seeds."""
-    by: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    for t in records:
-        if t["opt"] in ("GP", "NM"):
-            by[t["fid"]][t["opt"]].append(float(np.mean(t["lr"])))
-    winners = {}
-    for fid, opts in by.items():
-        assert "GP" in opts and "NM" in opts, f"incomplete GP/NM runs for {fid}"
-        winners[fid] = "GP" if np.mean(opts["GP"]) < np.mean(opts["NM"]) else "NM"
-    return winners
-
-
-def _scan_shard_meta(path: Path) -> dict[str, Any]:
-    """Pass-1 worker: extract lightweight scoring metadata for train/val records."""
-    train_fam: dict[tuple[int, str, str], list[float]] = defaultdict(list)
-    fid_scores: dict[tuple[str, int, str, str, str], list[float]] = defaultdict(list)
-    is_stage1 = False
+def _scan_shard(path: Path) -> dict[tuple[int, str, str], tuple[float, int]]:
+    """Pass-1 worker: (dim, family, opt) -> (sum of mean_lr, number of runs) over the train records of one shard."""
+    acc: dict[tuple[int, str, str], list] = defaultdict(lambda: [0.0, 0])
     for line in open(path):
         t = json.loads(line)
-        split = t["split"]
-        if split not in FILES:
+        if t["split"] not in FILES:
             continue
         fam = t["family"]
-        assert fam not in HELD_OUT, f"held-out family {fam!r} in {split}"
-        assert not fam.startswith("bbob_f"), f"BBOB leakage: {fam!r} in {split}"
-        if "dim" in t or t["opt"] in ("BOBYQA", "TURBO"):
-            is_stage1 = True
-        dim = _record_dim(t)
-        opt = t["opt"]
-        if opt == "RS":
-            continue
-        mean_lr = float(t["mean_lr"]) if "mean_lr" in t else float(np.mean(t["lr"]))
-        if split == "train":
-            train_fam[(dim, fam, opt)].append(mean_lr)
-        fid_scores[(split, dim, fam, t["fid"], opt)].append(mean_lr)
-    return {
-        "is_stage1": is_stage1,
-        "train_fam": {k: (float(sum(v)), len(v)) for k, v in train_fam.items()},
-        "fid_scores": dict(fid_scores),
-    }
+        assert fam not in HELD_OUT, f"held-out family {fam!r} in {t['split']}"
+        assert not fam.startswith("bbob_f"), f"BBOB leakage: {fam!r} in {t['split']}"
+        if t["split"] == "train" and t["opt"] != "RS":
+            a = acc[(_record_dim(t), fam, t["opt"])]
+            a[0] += float(t["mean_lr"]) if "mean_lr" in t else float(np.mean(t["lr"]))
+            a[1] += 1
+    return {k: (v[0], v[1]) for k, v in acc.items()}
 
 
-def compute_global_labels(
-    files: list[Path],
-    best_mode: str,
-    best_margin: float,
-    workers: int,
-) -> dict[str, Any]:
-    """Pass 1 across all shards: compute train-only (dim, family) winners and per-(split, fid) BEST labels."""
+def family_winners(files: list[Path], workers: int = 1) -> dict[tuple[int, str], dict[str, Any]]:
+    """(dim, family) -> winner, runner_up, lead (mean_lr, > 0) and mean_lr per optimizer, from the train split only."""
     if workers <= 1 or len(files) <= 1:
-        partials = [_scan_shard_meta(f) for f in files]
+        partials = [_scan_shard(f) for f in files]
     else:
         with mp.get_context("spawn").Pool(min(workers, len(files))) as pool:
-            partials = pool.map(_scan_shard_meta, files, chunksize=1)
-
-    is_stage1 = any(p["is_stage1"] for p in partials)
-    fam_sum: dict[tuple[int, str], dict[str, list[float]]] = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
-    fid_map: dict[tuple[str, int, str, str], dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-
+            partials = pool.map(_scan_shard, files, chunksize=1)
+    acc: dict[tuple[int, str], dict[str, list]] = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
     for p in partials:
-        for (dim, fam, opt), (s_val, cnt) in p["train_fam"].items():
-            fam_sum[(dim, fam)][opt][0] += s_val
-            fam_sum[(dim, fam)][opt][1] += cnt
-        for (split, dim, fam, fid, opt), vals in p["fid_scores"].items():
-            fid_map[(split, dim, fam, fid)][opt].extend(vals)
-
-    # Empirical (dim, family) winners strictly from train split
-    family_winners: dict[tuple[int, str], str] = {}
-    for (dim, fam), opt_stats in sorted(fam_sum.items()):
-        comp = [o for o in STAGE1_COMPETING_OPTS if o in opt_stats and opt_stats[o][1] > 0]
-        if not comp:
-            comp = sorted(opt_stats.keys())
-        family_winners[(dim, fam)] = min(comp, key=lambda o: opt_stats[o][0] / opt_stats[o][1])
-
-    # Determine per-(split, fid) winner
-    fid_winners: dict[tuple[str, str], str] = {}
-    label_counts_by_fn: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
-    margin_kept: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(lambda: [0, 0]))
-
-    for (split, dim, fam, fid), opt_vals in sorted(fid_map.items()):
-        comp = [o for o in STAGE1_COMPETING_OPTS if o in opt_vals]
-        if not comp:
-            comp = sorted(opt_vals.keys())
-        means = {o: float(np.mean(opt_vals[o])) for o in comp}
-        ranked = sorted(comp, key=lambda o: means[o])
-        best_opt = ranked[0]
-        margin = (means[ranked[1]] - means[ranked[0]]) if len(ranked) >= 2 else float("inf")
-        kept = margin >= best_margin
-        margin_kept[split][str(dim)][0] += int(kept)
-        margin_kept[split][str(dim)][1] += 1
-
-        if best_mode == "family":
-            w = family_winners[(dim, fam)] if (is_stage1 or fam not in WINNER) else WINNER[fam]
-        elif best_mode == "instance":
-            w = best_opt
-        elif best_mode == "hybrid":
-            fallback = family_winners[(dim, fam)] if (dim, fam) in family_winners else WINNER[fam]
-            w = best_opt if kept else fallback
-        elif best_mode == "instance_margin":
-            w = best_opt if kept else ""
-        else:
-            raise ValueError(f"Unknown best_mode: {best_mode!r}")
-
-        fid_winners[(split, fid)] = w
-        label_counts_by_fn[split][str(dim)][w or "OMITTED"] += 1
-
-    label_shares_per_dim: dict[str, dict[str, Any]] = {}
-    for split, dim_map in sorted(label_counts_by_fn.items()):
-        label_shares_per_dim[split] = {}
-        for dim_s, ctr in sorted(dim_map.items(), key=lambda kv: int(kv[0])):
-            tot = sum(ctr.values())
-            label_shares_per_dim[split][dim_s] = {
-                "n_functions": tot,
-                "counts": dict(sorted(ctr.items())),
-                "shares": {k: round(v / tot, 4) for k, v in sorted(ctr.items())} if tot else {},
-            }
-
-    hybrid_kept_rate: dict[str, dict[str, float]] = {}
-    for split, dim_map in sorted(margin_kept.items()):
-        hybrid_kept_rate[split] = {
-            dim_s: round(k_cnt / tot, 4) if tot else 0.0
-            for dim_s, (k_cnt, tot) in sorted(dim_map.items(), key=lambda kv: int(kv[0]))
+        for (dim, fam, opt), (total, n) in p.items():
+            acc[(dim, fam)][opt][0] += total
+            acc[(dim, fam)][opt][1] += n
+    out = {}
+    for key, opts in sorted(acc.items()):
+        means = {o: v[0] / v[1] for o, v in opts.items()}
+        ranked = sorted(means, key=means.get)
+        out[key] = {
+            "winner": ranked[0],
+            "runner_up": ranked[1] if len(ranked) > 1 else None,
+            "lead": round(means[ranked[1]] - means[ranked[0]], 4) if len(ranked) > 1 else None,
+            "mean_lr": {o: round(means[o], 4) for o in ranked},
         }
-
-    return {
-        "is_stage1": is_stage1,
-        "family_winners": {f"d{d}:{fam}": opt for (d, fam), opt in sorted(family_winners.items())},
-        "fid_winners": fid_winners,
-        "label_shares_per_dim": label_shares_per_dim,
-        "margin_kept_rate_per_dim": hybrid_kept_rate,
-    }
+    return out
 
 
 def process(job):
-    """Pass-2 worker: write train/val text lines for one shard using precomputed global winners."""
-    path, part, a, fid_winners = job
+    """Pass-2 worker: write train/val text lines for one shard using the family winners."""
+    path, part, a, winners = job
     n: Counter[str] = Counter()
     line_stats: Counter[str] = Counter()
     with open(f"{part}.train", "w") as tr, open(f"{part}.val", "w") as va:
@@ -234,7 +138,7 @@ def process(job):
             assert fam not in HELD_OUT, "held-out family in train / val"
             assert not fam.startswith("bbob_f"), "BBOB family in train / val"
             dim = _record_dim(t)
-            w = fid_winners[(split, t["fid"])]
+            w = winners[(dim, fam)]["winner"]
             emitted = lines_of(t, a, winner=w)
             n_full = len(tags(t, w))
             fh = tr if split == "train" else va
@@ -259,10 +163,6 @@ def main(argv: list[str] | None = None) -> None:
                     help="always emit the exact inference-matched prefix at m = n_init (train only)")
     ap.add_argument("--n_prefixes", type=int, default=0,
                     help="number of additional random inference-matched prefixes per train trajectory")
-    ap.add_argument("--best_mode", choices=["family", "instance", "hybrid", "instance_margin"], default="family",
-                    help="how BEST is labelled: family, instance, hybrid (margin + train family fallback), or instance_margin")
-    ap.add_argument("--best_margin", type=float, default=0.20,
-                    help="minimum mean_lr margin (runner_up - best) for hybrid / instance_margin modes (default: 0.20)")
     ap.add_argument("--max_seq_length", type=int, default=1536,
                     help="sequence length used for block-token-per-epoch accounting in manifest.json (default: 1536)")
     ap.add_argument("--seed", type=int, default=0)
@@ -275,13 +175,14 @@ def main(argv: list[str] | None = None) -> None:
     if not files:
         sys.exit(f"no traj_*.jsonl in {a.corpus}")
 
-    # Pass 1: global labels across all shards
-    label_info = compute_global_labels(files, a.best_mode, a.best_margin, a.workers)
-    fid_winners = label_info["fid_winners"]
+    # Pass 1: family winners across all shards
+    winners = family_winners(files, a.workers)
+    for (dim, fam), w in winners.items():
+        print(f"d={dim} {fam:24} winner {w['winner']:7} lead {w['lead']} over {w['runner_up']}", file=sys.stderr)
 
     # Pass 2: parallel shard export
     parts = [out / f"_part{n:05d}" for n in range(len(files))]
-    jobs = [(f, p, a, fid_winners) for f, p in zip(files, parts)]
+    jobs = [(f, p, a, winners) for f, p in zip(files, parts)]
     if a.workers <= 1 or len(files) <= 1:
         results = [process(j) for j in jobs]
     else:
@@ -307,10 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     block_tokens = train_lines * int(a.max_seq_length)
     manifest = {
         "args": vars(a),
-        "is_stage1": label_info["is_stage1"],
-        "family_winners": label_info["family_winners"],
-        "label_shares_per_dim": label_info["label_shares_per_dim"],
-        "margin_kept_rate_per_dim": label_info["margin_kept_rate_per_dim"],
+        "family_winners": {f"d{d}:{fam}": w for (d, fam), w in winners.items()},
         "line_counts": {
             "train": train_lines,
             "val": split_line_counts.get("val", 0),
@@ -332,7 +230,7 @@ def main(argv: list[str] | None = None) -> None:
     print(json.dumps({
         "line_counts": manifest["line_counts"],
         "block_tokens_per_epoch": manifest["block_tokens_per_epoch"],
-        "label_shares_per_dim": manifest["label_shares_per_dim"],
+        "family_winners": {k: w["winner"] for k, w in manifest["family_winners"].items()},
     }, indent=1))
 
 

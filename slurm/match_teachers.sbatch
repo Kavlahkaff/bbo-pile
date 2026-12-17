@@ -9,5 +9,5 @@
 #SBATCH --output=logs/%x-%j.out
 # Barnard. Replicated teacher runs and next-point draws -> $WORK/match/teachers.jsonl. Resubmitting resumes.
 source slurm/common.sh cpu
-python -m evaluation.match teachers --families $FAMILIES "${NM_DEDUP_ARG[@]}" --workers "$SLURM_CPUS_PER_TASK" \
+python -m evaluation.match teachers --families $FAMILIES "${NM_DEDUP_ARG[@]}" --gp_search "$GP_SEARCH" --workers "$SLURM_CPUS_PER_TASK" \
   --output "$WORK/match/teachers.jsonl"

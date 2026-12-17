@@ -11,6 +11,7 @@
 #SBATCH --output=logs/%x-%A_%a.out
 # Capella/Alpha. Closed-loop rollouts on the test/val functions. Resubmitting resumes.
 source slurm/common.sh gpu
+[[ -f $CKPT/final/lit_model.pth ]] || { echo "[FATAL] no final model in $CKPT: training failed" >&2; exit 1; }
 BATCH_ARG=(); if [[ -n ${ROLLOUT_BATCH:-} ]]; then BATCH_ARG=(--batch "$ROLLOUT_BATCH"); fi
 python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" --split "$SPLIT" --families $FAMILIES \
   --tags $TAGS --temperature "$TEMP" "${TEMP_SCHED_ARGS[@]}" "${BATCH_ARG[@]}" \
