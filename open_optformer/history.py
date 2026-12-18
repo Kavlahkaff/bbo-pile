@@ -88,6 +88,8 @@ class History:
     space_first: bool = False
     # if set, MARKER follows the trial with this number (the end of the initial design)
     n_init: int | None = None
+    # text written before trial t (t -> text), e.g. the scratchpad of a GP proposal (evaluation.prompt.scratch_text)
+    notes: dict = field(default_factory=dict)
 
     def add_trial(self, config, result):
 
@@ -151,6 +153,7 @@ class History:
         if len(self.trials) > 0:
             codes = log_tokens([trial.metric for trial in self.trials], self.num_numeric_tokens)
             for t, trial in enumerate(self.trials):
+                string += self.notes.get(t, "")
                 for i, (hp_name, hp) in enumerate(hypers):
                     if not isinstance(hp, Domain):
                         continue

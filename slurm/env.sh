@@ -38,6 +38,11 @@ PREFIX_LOSS=${PREFIX_LOSS:-all}        # last: prefix lines have a loss on their
 NAME_SUFFIX=${NAME_SUFFIX-}            # of the tokenized data
 EXPORT_SUFFIX=${EXPORT_SUFFIX-}        # of the text lines, which several data sets can share
 RUN_SUFFIX=${RUN_SUFFIX-}              # of the model, when only the training differs
+SHUFFLE_PREFIXES=${SHUFFLE_PREFIXES:-0} # GP imitation (datagen/augment_gp.py, compile_traces.py): shuffled prefix lines per GP run
+K_SAMPLES=${K_SAMPLES:-0}              # draws of the teacher at the last step of GP prefix lines (0: one)
+SCRATCH=${SCRATCH:-0}                  # 1: the teacher's length scales before every GP proposal (GP tag)
+DART=${DART:-0}                        # 1: add the GP runs with injected mistakes
+GP_EXTRAS=${GP_EXTRAS:-$WORK/gp_extras}
 MODEL=${MODEL:-qwen3_30M}
 TOKENS=${TOKENS:-2.4B}
 LR=${LR:-1e-3}
@@ -56,6 +61,12 @@ MARKER_ARG=(); [[ $MARKER == 1 ]] && MARKER_ARG=(--marker)
 COMPILE_ARGS=("${MARKER_ARG[@]}" --max_seq_length "$MAX_SEQ_LENGTH")
 if [[ $INCLUDE_INIT_PREFIX == 1 ]]; then COMPILE_ARGS+=(--include_init_prefix); fi
 if [[ $N_PREFIXES != 0 ]]; then COMPILE_ARGS+=(--n_prefixes "$N_PREFIXES"); fi
+if [[ $SHUFFLE_PREFIXES != 0 ]]; then COMPILE_ARGS+=(--shuffle_prefixes "$SHUFFLE_PREFIXES"); fi
+if [[ $K_SAMPLES != 0 ]]; then COMPILE_ARGS+=(--k_samples "$K_SAMPLES"); fi
+if [[ $SCRATCH == 1 ]]; then COMPILE_ARGS+=(--scratch); fi
+if [[ $DART == 1 ]]; then COMPILE_ARGS+=(--dart); fi
+if [[ $K_SAMPLES != 0 || $SCRATCH == 1 || $DART == 1 ]]; then COMPILE_ARGS+=(--gp_extras "$GP_EXTRAS"); fi
+STUDENT_ARGS=(); [[ $SCRATCH == 1 ]] && STUDENT_ARGS=(--scratch)   # rollouts and diagnosis of a scratchpad model
 PREPROCESS_ARGS=(--block_size "$BLOCK_SIZE")
 if [[ $PACK == 1 ]]; then PREPROCESS_ARGS+=(--pack); elif [[ -n $PAD_TOKEN_ID ]]; then PREPROCESS_ARGS+=(--pad_to_block); fi
 TRAIN_EXTRA_ARGS=()

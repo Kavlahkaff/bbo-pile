@@ -57,6 +57,10 @@ class SyneTuneData(DataModule):
         if self.mask_until_token is not None:
             self.mask_until_id = self._single(tokenizer, self.mask_until_token)
         self.bar_id = self._single(tokenizer, "|")
+        try:
+            self._scratch_ids = {"close_id": self._single(tokenizer, "&"), "open_id": self._single(tokenizer, "<0>")}
+        except ValueError:
+            self._scratch_ids = {}
         if self.packed:
             self.start_id = int(tokenizer.encode("search-space", bos=False)[0])
         elif self.prefix_loss != "all":
@@ -74,6 +78,10 @@ class SyneTuneData(DataModule):
         if len(ids) != 1:
             raise ValueError(f"{text!r} must be a single token, got {ids}")
         return int(ids[0])
+
+    def scratch_ids(self) -> dict:
+        """Ids of the scratchpad brackets <0> and &, for counting the points (packing.count_actions)."""
+        return getattr(self, "_scratch_ids", {})
 
     def masking(self) -> dict:
         """Arguments of packing.mask_targets."""

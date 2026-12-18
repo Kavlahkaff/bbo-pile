@@ -120,7 +120,7 @@ def main(argv=None):
 
     for d in args.exports:
         eos_found = 0
-        lines = open(Path(d) / "train.txt", encoding="utf-8").read().splitlines()
+        lines = [l.split("\t", 1)[0] for l in open(Path(d) / "train.txt", encoding="utf-8").read().splitlines()]   # no json part
         if not lines:
             report[str(d)] = {"lines": 0}
             continue
@@ -183,6 +183,19 @@ def main(argv=None):
         boundary_fail.extend(_check_boundary_for_dim(tok, dim, seps))
     report["prefix_boundary_failures"] = boundary_fail
     ok &= not boundary_fail
+
+    # the scratchpad of GP points (variant log_marker_ls): |<0>l0,l1&k0,k1 must stay these single tokens
+    scratch_fail = []
+    if "INIT" in symbols:
+        for case in ("|<0>123,4&56,789", "INIT<0>0,999&10,0"):
+            pieces = [tok.processor.id_to_piece(int(i)) for i in tok.encode(case, bos=False)]
+            pieces = [x for x in pieces if x != "\u2581"]
+            want = [case[:case.index("<")]] + ["<0>", case.split(">")[1].split(",")[0], ",",
+                                               case.split(",")[1].split("&")[0], "&", case.split("&")[1].split(",")[0], ",", case.split(",")[-1]]
+            if pieces != want:
+                scratch_fail.append({"case": case, "pieces": pieces})
+    report["scratch_boundary_failures"] = scratch_fail
+    ok &= not scratch_fail
 
     per_dim_hdr = {f"d{dim}": len(toks) for dim, toks in sorted(headers_by_dim.items())}
     report["distinct_header_tokenizations_per_dim"] = per_dim_hdr

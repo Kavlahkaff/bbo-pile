@@ -40,7 +40,7 @@ from litgpt.utils import (
 from litgpt.parser_config import save_hyperparameters
 
 from chuncked_cross_entropy import chunked_cross_entropy
-from packing import PackedGPT, count_actions, mask_targets
+from packing import PackedGPT, count_actions, mask_targets, split_flags
 
 
 def setup(
@@ -277,6 +277,7 @@ def main(
         eval=eval,
         loss_weights=loss_weights,
         masking=masking,
+        scratch_ids=data.scratch_ids() if hasattr(data, "scratch_ids") else {},
     )
 
     # Save final checkpoint
@@ -314,6 +315,7 @@ def fit(
     num_nodes: int = 1,
     loss_weights: Optional[torch.Tensor] = None,
     masking: Optional[dict] = None,
+    scratch_ids: Optional[dict] = None,
 ) -> None:
     model = state["model"]
     optimizer = state["optimizer"]
@@ -360,6 +362,9 @@ def fit(
     # choices of the optimizers that the model was trained on; counted when the data says what a choice is
     count = {k: (masking or {}).get(k) for k in ("bar_id", "mask_until_id")}
     count = count if None not in count.values() else None
+    if count:
+        count.update(scratch_ids or {})                    # a scratchpad changes what comes before a point
+    packed = (masking or {}).get("start_id") is not None
     actions = torch.zeros((), dtype=torch.long, device=fabric.device)
 
     for train_data in train_iterator:
@@ -374,16 +379,16 @@ def fit(
         state["iter_num"] += 1
         iter_t0 = time.perf_counter()
 
-        input_ids = train_data[:, 0 : model.max_seq_length].contiguous().long()
-        targets = train_data[:, 1 : (model.max_seq_length + 1)].contiguous().long()
-        targets = mask_targets(input_ids, targets, **(masking or {}))
+        ids, flags = split_flags(train_data[:, 0 : (model.max_seq_length + 1)].long())   # flags: packing.py
+        input_ids, targets = ids[:, :-1].contiguous(), ids[:, 1:].contiguous()
+        targets = mask_targets(input_ids, targets, flags=flags[:, 1:], **(masking or {}))
 
         if count:
             actions += count_actions(input_ids, targets, **count)
 
         is_accumulating = state["iter_num"] % train.gradient_accumulation_iters(devices, num_nodes) != 0
         with fabric.no_backward_sync(model, enabled=is_accumulating):
-            logits = model(input_ids)
+            logits = model(input_ids, flags[:, :-1].contiguous()) if packed else model(input_ids)
             loss = chunked_cross_entropy(logits, targets, weight=loss_weights)
             fabric.backward(loss / train.gradient_accumulation_iters(devices, num_nodes))
 
@@ -485,10 +490,11 @@ def validate(
     for k, batch in enumerate(val_dataloader):
         if k >= max_iters:
             break
-        input_ids = batch[:, 0 : model.max_seq_length].contiguous().long()
-        targets = batch[:, 1 : (model.max_seq_length + 1)].contiguous().long()
-        targets = mask_targets(input_ids, targets, **(masking or {}))
-        logits = model(input_ids)
+        ids, flags = split_flags(batch[:, 0 : (model.max_seq_length + 1)].long())
+        input_ids, targets = ids[:, :-1].contiguous(), ids[:, 1:].contiguous()
+        targets = mask_targets(input_ids, targets, flags=flags[:, 1:], **(masking or {}))
+        packed = (masking or {}).get("start_id") is not None
+        logits = model(input_ids, flags[:, :-1].contiguous()) if packed else model(input_ids)
         loss = chunked_cross_entropy(logits, targets, weight=loss_weights)
         losses.append(loss)
 

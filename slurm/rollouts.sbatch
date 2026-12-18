@@ -13,6 +13,6 @@
 source slurm/common.sh gpu
 [[ -f $CKPT/final/lit_model.pth ]] || { echo "[FATAL] no final model in $CKPT: training failed" >&2; exit 1; }
 BATCH_ARG=(); if [[ -n ${ROLLOUT_BATCH:-} ]]; then BATCH_ARG=(--batch "$ROLLOUT_BATCH"); fi
-python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" --split "$SPLIT" --families $FAMILIES \
+python -m evaluation.rollout --checkpoint_dir "$CKPT/final" "${MARKER_ARG[@]}" "${STUDENT_ARGS[@]}" --split "$SPLIT" --families $FAMILIES \
   --tags $TAGS --temperature "$TEMP" "${TEMP_SCHED_ARGS[@]}" "${BATCH_ARG[@]}" \
   --shard "$SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT" --output "$ROLLOUTS/${RUN}_$SLURM_ARRAY_TASK_ID.jsonl"

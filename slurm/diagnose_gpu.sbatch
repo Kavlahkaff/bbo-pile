@@ -12,5 +12,5 @@
 # Capella/Alpha. Choices of the student for evaluation/diagnose_gp.py -> $WORK/diagnose/$DIAG_<shard>.jsonl. Resubmitting resumes.
 # $STEP and $DIAG come from submit_diagnose.sh
 source slurm/common.sh gpu
-python -m evaluation.diagnose_gp student --checkpoint_dir "$CKPT/$STEP" "${MARKER_ARG[@]}" --gp_search "$GP_SEARCH" ${DIAG_ARGS:-} \
+python -m evaluation.diagnose_gp student --checkpoint_dir "$CKPT/$STEP" "${MARKER_ARG[@]}" "${STUDENT_ARGS[@]}" --gp_search "$GP_SEARCH" ${DIAG_ARGS:-} \
   --shard "$SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT" --output "$WORK/diagnose/${DIAG}_$SLURM_ARRAY_TASK_ID.jsonl"

@@ -23,6 +23,15 @@ report
   peak10        is the most likely cell within 10 steps of the target
   unmoved10, moved10     hit10 of the same few draws, as drawn and after moving each to its nearest peak
   step/target step       distance of the draws to the best point so far, relative to that of the target (< 1: too local)
+  distribution  does the student draw its next point from the same distribution as the teacher? On every history, 2 x N
+                draws of the teacher (its own search, --dist_draws N) and N draws of the student, counted in tiles of 10 x 10
+                and 50 x 50 steps. tv = total variation distance between the student's and the teacher's first N draws;
+                floor = the same between the teacher's two sets, what a perfect imitation scores (per model: on own histories
+                every model has its own). ce = mean -log of the student's probability of the tiles of all 2N teacher draws
+                (lower is better; for a scratchpad model the map mixes SCRATCH_DRAWS scratchpads).
+Scratchpad models (--scratch, variant log_marker_ls) write the GP's length scales before every point, also in the history:
+GP and shuffled histories get the teacher's, own histories the student's own. Their draws are independent (scratchpad,
+point) samples; their maps mix SCRATCH_DRAWS scratchpads drawn with the same random numbers on every history of a step.
 Intervals: 95%, bootstrap over functions."""
 import argparse
 import glob
@@ -45,6 +54,7 @@ KS = (1, 2, 3, 5, 8, 12, 16, 20, 25, 30, 35, 40)
 HANDOVER = (5, 10, 15, 20, 30)
 LONG = SEARCH["long"]
 DRAWS, MOVED, PEAK_W, NEAR = 128, 16, 30, 50
+SCRATCH_DRAWS, TILE_KEEP, DIST = 4, 1e-5, 32   # scratchpads per map (mixture); tiles stored; teacher draws per set
 VARIANTS = ("fixed_ls", "isotropic", "beta1", "beta0", "beta9")
 
 
@@ -86,6 +96,8 @@ def local_peak(J, rows, p, w=PEAK_W):
     for j, a in enumerate(rows):
         if lo0 <= a <= hi0:
             W[a - lo0] = J[j, lo1:hi1 + 1]
+    if W.max() == 0:
+        return list(p)
     a, b = np.unravel_index(smooth(W).argmax(), W.shape)
     return [int(a + lo0), int(b + lo1)]
 
@@ -105,16 +117,32 @@ def draw(rng, p):
     return int(min(np.searchsorted(c, rng.random() * c[-1], side="right"), len(p) - 1))
 
 
-def continue_runs(student, fns, starts, n_init, decoder, label, batch, tag="GP"):
-    """Closed loop until TRIALS points. starts: points on the grid, one list per function."""
+def is_scratch(student):
+    return getattr(student, "scratch", False)
+
+
+def with_scratch(student, prompts, rngs, batch):
+    """Scratchpads drawn with one generator per prompt -> prompts and codes."""
+    return student.with_scratch(prompts, ["GP"] * len(prompts), lambda ids, rows: [
+        draw(rngs[j], p) for j, p in zip(rows, student.number_probs([ids[j] for j in rows], batch).double().numpy())])
+
+
+def continue_runs(student, fns, starts, n_init, decoder, label, batch, tag="GP", notes=None):
+    """Closed loop until TRIALS points. starts: points on the grid, one list per function; notes: the scratchpads of the
+    start (dicts t -> codes; scratchpad models). Returns points, values and scratchpads."""
     K = [[list(p) for p in s] for s in starts]
     Y = [f(np.array(k) / (Q - 1)).tolist() for f, k in zip(fns, K)]
+    N = [dict(n) for n in notes] if notes is not None else [{} for _ in fns]
     rngs = [np.random.default_rng(seed_of("diag-student", label, decoder, f.fid)) for f in fns]
     while True:
         live = [j for j in range(len(fns)) if len(K[j]) < TRIALS]
         if not live:
-            return K, Y
-        prompts = [student.prompt(tag, K[j], Y[j], n_init[j]) for j in live]
+            return K, Y, N
+        prompts = [student.prompt(tag, K[j], Y[j], n_init[j], N[j]) for j in live]
+        if is_scratch(student):
+            prompts, codes = with_scratch(student, prompts, [rngs[j] for j in live], batch)
+            for j, c in zip(live, codes):
+                N[j][len(K[j])] = c
         P0 = student.number_probs(prompts, batch).double().numpy()
         k0 = [draw(rngs[j], p) for j, p in zip(live, P0)]
         near = [[a] if decoder == "plain" else list(range(max(a - PEAK_W - 2, 0), min(a + PEAK_W + 2, Q - 1) + 1)) for a in k0]
@@ -127,25 +155,77 @@ def continue_runs(student, fns, starts, n_init, decoder, label, batch, tag="GP")
             Y[j].append(float(fns[j](np.array([p]) / (Q - 1))[0]))
 
 
-def next_choices(student, hist, labels, batch, keep=1e-5):
-    """hist: (k, y, n_init) per history. Draws, peak and moved draws of the next point, and the map in 10 x 10-step tiles."""
-    prompts = [student.prompt("GP", *h) for h in hist]
+def joint(student, prompts, batch, keep):
+    """Probabilities of the next point: per prompt the rows k0 with P(k0) > keep and P(k0, k1) on them."""
     P0 = student.number_probs(prompts, batch).double().numpy()
     rows = [np.flatnonzero(p > keep).tolist() for p in P0]
     P1 = second_probs(student, prompts, rows, batch)
+    return [(p0[R, None] * p1, R) for p0, R, p1 in zip(P0, rows, P1)]
+
+
+def step_of(lab):
+    """fid|src|k -> fid|k: the scratchpads of a map use the same random numbers on the GP, own and shuffled history of a step."""
+    fid, _, k = lab.split("|")
+    return f"{fid}|{k}"
+
+
+def scratch_joint(student, prompts, labels, batch, keep):
+    """A scratchpad model: the map of the next point mixes over SCRATCH_DRAWS sampled scratchpads per history."""
+    big, owner = [], []
+    for m in range(SCRATCH_DRAWS):
+        rngs = [np.random.default_rng(seed_of("diag-scratch", step_of(lab), m)) for lab in labels]
+        big += with_scratch(student, prompts, rngs, batch)[0]
+        owner += list(range(len(prompts)))
+    F = [np.zeros((Q, Q)) for _ in prompts]
+    for o, (J, R) in zip(owner, joint(student, big, batch, keep)):
+        F[o][R] += J / SCRATCH_DRAWS
     out = []
-    for p0, R, p1, lab in zip(P0, rows, P1, labels):
-        J = p0[R, None] * p1
+    for f in F:
+        R = np.flatnonzero(f.sum(1) > 0).tolist()
+        out.append((f[R], R))
+    return out
+
+
+def sample_points(student, prompts, labels, n, batch):
+    """n independent draws per prompt of a scratchpad model: a scratchpad, then the point given it."""
+    big = [p for p in prompts for _ in range(n)]
+    rngs = [np.random.default_rng(seed_of("diag-next", lab, i)) for lab in labels for i in range(n)]
+    big, _ = with_scratch(student, big, rngs, batch)
+    k0 = [draw(r, p) for r, p in zip(rngs, student.number_probs(big, batch).double().numpy())]
+    big = [s + [int(student.numbers[a]), student.comma] for s, a in zip(big, k0)]
+    k1 = [draw(r, p) for r, p in zip(rngs, student.number_probs(big, batch).double().numpy())]
+    pts = [[a, b] for a, b in zip(k0, k1)]
+    return [pts[j * n:(j + 1) * n] for j in range(len(prompts))]
+
+
+def next_choices(student, hist, labels, batch, keep=1e-5):
+    """hist: (k, y, n_init[, notes]) per history. Draws, peak and moved draws of the next point, and the map in 10 x 10-step
+    tiles (stored sparsely, except for shuffled histories, where only their distance to the true order is needed)."""
+    prompts = [student.prompt("GP", *h) for h in hist]
+    scratch = is_scratch(student)
+    JR = scratch_joint(student, prompts, labels, batch, keep) if scratch else joint(student, prompts, batch, keep)
+    S = sample_points(student, prompts, labels, DRAWS, batch) if scratch else None
+    out = []
+    for j, ((J, R), lab) in enumerate(zip(JR, labels)):
         mass = J.sum()
-        rng = np.random.default_rng(seed_of("diag-next", lab))
-        c = rng.choice(J.size, DRAWS, p=J.ravel() / mass)
-        D = [[int(R[a]), int(b)] for a, b in zip(*np.unravel_index(c, J.shape))]
+        if scratch:
+            D = S[j]
+        else:
+            rng = np.random.default_rng(seed_of("diag-next", lab))
+            c = rng.choice(J.size, DRAWS, p=J.ravel() / mass)
+            D = [[int(R[a]), int(b)] for a, b in zip(*np.unravel_index(c, J.shape))]
         F = np.zeros((Q, Q))
         F[R] = J
-        tiles = F.reshape(100, 10, 100, 10).sum((1, 3)) / mass
+        raw_tiles = F.reshape(100, 10, 100, 10).sum((1, 3))
+        tiles = raw_tiles / mass
         pk = np.unravel_index(smooth(F).argmax(), F.shape)
-        out.append(({"draws": D, "peak": [int(pk[0]), int(pk[1])], "moved": [local_peak(J, R, d) for d in D[:MOVED]],
-                     "mass": float(mass), "entropy": float(-(J[J > 0] / mass * np.log(J[J > 0] / mass)).sum())}, tiles))
+        r = {"draws": D, "peak": [int(pk[0]), int(pk[1])], "moved": [local_peak(J, R, d) for d in D[:MOVED]],
+             "mass": float(mass), "entropy": float(-(J[J > 0] / mass * np.log(J[J > 0] / mass)).sum())}
+        if lab.split("|")[1] != "shuffled":
+            big = np.flatnonzero(raw_tiles.ravel() >= TILE_KEEP)
+            kept = np.round(raw_tiles.ravel()[big], 7)
+            r["tiles"] = {"i": big.tolist(), "p": kept.tolist(), "rest": float(max(1 - kept.sum(), 0.0))}
+        out.append((r, tiles))
     return out
 
 
@@ -155,6 +235,12 @@ def shuffled(k, y, n0, lab):
     return [k[i] for i in o], [y[i] for i in o]
 
 
+def teacher_notes(k, y, n0):
+    """The teacher's length-scale codes before each proposal of a history (k on the grid): {t: codes}."""
+    from datagen.augment_gp import ls_codes
+    return {n0 + i: c for i, c in enumerate(ls_codes(k, y, n0))}
+
+
 def cmd_student(a):
     from evaluation.rollout import Student
     s, n = map(int, a.shard.split("/"))
@@ -162,7 +248,7 @@ def cmd_student(a):
     out = Path(a.output)
     done = {d["fid"] for d in lines(out)} if out.exists() else set()
     todo = [t for t in todo if f"{t[0]}-{t[1]}" not in done]
-    student = Student(a.checkpoint_dir, a.marker)
+    student = Student(a.checkpoint_dir, a.marker, scratch=a.scratch)
     print(f"{len(todo)} functions to do, {len(done)} done", flush=True)
     t0 = time.time()
     with open_resumed(out) as fh:
@@ -172,23 +258,32 @@ def cmd_student(a):
             n0 = [len(x) for x in X0]
             G = [grid(gp_run(f, x, None, a.gp_search)) for f, x in zip(fns, X0)]
             Gy = [f(np.array(k) / (Q - 1)).tolist() for f, k in zip(fns, G)]
+            sc = is_scratch(student)
+            GN = [teacher_notes(g, gy, m) if sc else {} for g, gy, m in zip(G, Gy, n0)]   # the teacher's length scales
             runs, hand = {}, {}
             for dec in a.decoders:
                 runs[dec] = continue_runs(student, fns, [g[:m] for g, m in zip(G, n0)], n0, dec, "run", a.batch)
             for h in a.handover:
-                hand[h] = continue_runs(student, fns, [g[:m + h] for g, m in zip(G, n0)], n0, "plain", f"after{h}", a.batch)
+                hand[h] = continue_runs(student, fns, [g[:m + h] for g, m in zip(G, n0)], n0, "plain", f"after{h}", a.batch,
+                                        notes=[{t: c for t, c in gn.items() if t < m + h} for gn, m in zip(GN, n0)])
+            listed = lambda N, m: [N.get(t) for t in range(m, TRIALS)] if sc else None
             for j, f in enumerate(fns):
-                d = {"fid": f.fid, "family": f.family, "i": f.i, "group": f.group, "n_init": n0[j], "gp_search": a.gp_search, "gp": {"k": G[j], "y": Gy[j]},
-                     "runs": {dec: {"k": R[0][j], "y": R[1][j]} for dec, R in runs.items()},
+                d = {"fid": f.fid, "family": f.family, "i": f.i, "group": f.group, "n_init": n0[j], "gp_search": a.gp_search,
+                     "gp": {"k": G[j], "y": Gy[j], "notes": listed(GN[j], n0[j])},
+                     "runs": {dec: {"k": R[0][j], "y": R[1][j], "notes": listed(R[2][j], n0[j])} for dec, R in runs.items()},
                      "gp_then_student": {str(h): {"k": R[0][j], "y": R[1][j]} for h, R in hand.items()}, "next": {}}
                 H, lab = [], []
+                own_notes = runs["plain"][2][j]
                 for k in a.ks:
                     L = n0[j] + k - 1
-                    for src, kk, yy in (("gp", G[j], Gy[j]), ("own", d["runs"]["plain"]["k"], d["runs"]["plain"]["y"]),
-                                        ("shuffled", *shuffled(G[j][:L], Gy[j][:L], n0[j], f"{f.fid}|{k}"))):
+                    sk, sy = shuffled(G[j][:L], Gy[j][:L], n0[j], f"{f.fid}|{k}")
+                    for src, kk, yy, nn in (("gp", G[j], Gy[j], GN[j]), ("own", d["runs"]["plain"]["k"], d["runs"]["plain"]["y"], own_notes),
+                                            ("shuffled", sk, sy, None)):
                         if (src == "shuffled" and not a.shuffle) or (src == "own" and k == 1):
                             continue                   # at k = 1 own and gp are the same history
-                        H.append((kk[:L], yy[:L], n0[j]))
+                        if sc and src == "shuffled":   # the teacher's length scales on the shuffled order
+                            nn = teacher_notes(sk, sy, n0[j])
+                        H.append((kk[:L], yy[:L], n0[j], {t: c for t, c in (nn or {}).items() if t < L}))
                         lab.append(f"{f.fid}|{src}|{k}")
                 N = next_choices(student, H, lab, a.batch)
                 tiles = {q: t for q, (_, t) in zip(lab, N)}
@@ -218,8 +313,39 @@ def measures(P, target, gp, A):
     return r
 
 
+def tile_counts(idx, res):
+    """Flat indices of 10-step tiles -> counts in tiles of res (10 or 50) steps."""
+    idx = np.asarray(idx)
+    if res == 50:
+        idx = (idx // 100 // 5) * 20 + (idx % 100) // 5
+    u, c = np.unique(idx, return_counts=True)
+    return dict(zip(u.tolist(), c.tolist()))
+
+
+def tv(a, b, res):
+    A, B = tile_counts(a, res), tile_counts(b, res)
+    return 0.5 * sum(abs(A.get(t, 0) / len(a) - B.get(t, 0) / len(b)) for t in set(A) | set(B))
+
+
+def tile_of(P):
+    P = np.asarray(P)
+    return (P[:, 0] // 10) * 100 + P[:, 1] // 10
+
+
+def distribution(r, T):
+    """The student's next point (its exact draws and its map) against 2N draws T of the teacher (grid points)."""
+    n = len(T) // 2
+    S, t = tile_of(r["draws"][:n]), tile_of(T)
+    tiles = r["tiles"]
+    pmap = dict(zip(tiles["i"], tiles["p"]))
+    miss = tiles.get("rest", 0.0) / max(Q * Q // 100 - len(tiles["i"]), 1)   # a tile not stored: its share of the rest
+    return {"tv10": tv(S, t[:n], 10), "tv50": tv(S, t[:n], 50), "floor10": tv(t[n:], t[:n], 10), "floor50": tv(t[n:], t[:n], 50),
+            "ce": float(np.mean([-np.log(max(pmap.get(int(x), miss), 1e-12)) for x in t]))}
+
+
 def reference_function(job):
-    d, short, with_variants = job
+    d, short, with_variants, *rest = job
+    dist = rest[0] if rest else DIST
     fn, n0 = Function(d["family"], d["i"]), d["n_init"]
     g = np.linspace(0, 1, 101)
     C = np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
@@ -254,6 +380,10 @@ def reference_function(job):
             inc = X[int(np.argmin(y))]
             row["step_target"] = float(np.linalg.norm(target / (Q - 1) - inc))
             row["step_student"] = float(np.median(np.linalg.norm(pts(r["draws"]) - inc, axis=1)))
+            if src != "shuffled" and dist > 0 and "tiles" in r:
+                r2 = np.random.default_rng(seed_of("diag-dist-teacher", d["fid"], key))   # own stream: the other measures stay as they were
+                T2 = [np.rint(propose(gp, BETA, SEARCH[d["gp_search"]], r2) * (Q - 1)).astype(int) for _ in range(2 * dist)]
+                row["dist"] = distribution(r, T2)
             if src != "shuffled":
                 T = [np.rint(propose(gp, BETA, SEARCH[d["gp_search"]], rng) * (Q - 1)).astype(int) for _ in range(short)]
                 row["GP"] = measures(T, target, gp, A)
@@ -279,7 +409,7 @@ def cmd_reference(a):
     assert D, f"no results at {a.student}"
     out = Path(a.output)
     done = {d["fid"] for d in lines(out)} if out.exists() else set()
-    jobs = [(d, a.short, not a.no_variants) for f, d in D.items() if f not in done]
+    jobs = [(d, a.short, not a.no_variants, a.dist_draws) for f, d in D.items() if f not in done]
     print(f"{len(jobs)} functions, {len(done)} done", flush=True)
     t0 = time.time()
     with open_resumed(out) as fh, get_context("spawn").Pool(a.workers) as pool:
@@ -347,10 +477,13 @@ def cmd_report(a):
               [{"model": n, **{f"h={h}": ci([d["score"][f"gp>student:{h}"] - d["score"]["gp"] for d in R])
                                for h in HANDOVER if f"gp>student:{h}" in R[0]["score"]}} for n, R in S.items()])
         for src in ("gp", "own"):
+            # on GP histories every model sees the same histories and one teacher row serves all; on its own histories every
+            # model has its own, so each gets its own teacher row
+            refs = [("GP itself", next(iter(S.values())))] if src == "gp" else [(f"GP itself ({n})", R) for n, R in S.items()]
             rows = []
             for ph, (lo, hi) in PHASES.items():
-                for who, R in [("GP itself", next(iter(S.values())))] + list(S.items()):
-                    w = "GP" if who == "GP itself" else "student"
+                for who, R in refs + list(S.items()):
+                    w = "GP" if who.startswith("GP itself") else "student"
                     row = {"k": ph, "who": who}
                     for c in ("hit10", "hit50", "miss", "offset", "spread", "better"):
                         row[c] = pick(R, src, lo, hi, lambda r: r.get(w, {}).get(c))
@@ -360,6 +493,15 @@ def cmd_report(a):
                         row["step/target step"] = np.exp(pick(R, src, lo, hi, lambda r: np.log(max(r["step_student"], 1e-3) / max(r["step_target"], 1e-3))))
                     rows.append(row)
             table(f"next point on the histories of {'the real GP' if src == 'gp' else 'the student itself'}", rows)
+            rows = []
+            for ph, (lo, hi) in PHASES.items():
+                for n, R in S.items():
+                    if not any("dist" in r for d in R for r in d["next"].values()):
+                        continue                       # a reference made before the distribution test
+                    rows.append({"k": ph, "who": n, **{c: pick(R, src, lo, hi, lambda r: r.get("dist", {}).get(c))
+                                                       for c in ("tv10", "floor10", "tv50", "floor50", "ce")}})
+            table(f"distribution of the next point on {'GP' if src == 'gp' else 'its own'} histories: tv = student vs teacher, floor = "
+                  f"teacher vs teacher on the same histories (a perfect copy scores the floor), ce = -log P(teacher's draws)", rows)
         rows = []
         for ph, (lo, hi) in PHASES.items():
             for who, R in [("GP itself", next(iter(S.values())))] + list(S.items()):
@@ -395,6 +537,7 @@ def main(argv=None):
     p = sub.add_parser("student")
     p.add_argument("--checkpoint_dir", required=True)
     p.add_argument("--marker", action="store_true")
+    p.add_argument("--scratch", action="store_true", help="the model writes the GP's length scales before a point")
     p.add_argument("--functions", type=int, default=400, help="gp test functions")
     p.add_argument("--rosen", type=int, default=100, help="rosen test functions, as a contrast")
     p.add_argument("--ks", type=int, nargs="+", default=list(KS))
@@ -409,6 +552,7 @@ def main(argv=None):
     p = sub.add_parser("reference")
     p.add_argument("--student", nargs="+", required=True, help="output files of `student` (globs)")
     p.add_argument("--short", type=int, default=16, help="draws of the real teacher per history")
+    p.add_argument("--dist_draws", type=int, default=DIST, help="N: the distribution test uses 2N teacher draws per history (0: off)")
     p.add_argument("--no_variants", action="store_true")
     p.add_argument("--workers", type=int, default=os.cpu_count())
     p.add_argument("--output", required=True)
