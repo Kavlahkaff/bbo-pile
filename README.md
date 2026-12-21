@@ -1,5 +1,7 @@
 # `bbo-pile-selection` — In-Context Black-Box Optimizer Selection
 
+New to the project? Start with [`GUIDE.md`](GUIDE.md): concepts, the pipeline step by step, and the reasons behind each design choice.
+
 Autoregressive Qwen3-style transformers (based on [bbo-pile](https://github.com/syne-tune/bbo-pile)) trained on multi-dimensional continuous black-box optimization trajectories to:
 1. **Imitate** an orthogonal portfolio of strong BBO teachers on command via prompt tags, and
 2. **Select** the best optimization paradigm in-context under a `BEST` tag—evaluated strictly **zero-shot** on all 24 official BBOB functions.

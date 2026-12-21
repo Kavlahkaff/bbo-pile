@@ -88,13 +88,14 @@ def initial_design(fn: ProbeFunction, seed: int, snap_grid: bool = True) -> np.n
     return snap_point(X0, fn, snap_grid=snap_grid)
 
 
-def _warp_y(y_obs: np.ndarray, warped: str = "yj") -> np.ndarray:
+def _warp_y(y_obs: np.ndarray, warped: str = "yj", return_lambda: bool = False):
     """Standardize maximization target (-y_obs) with warped in {'none', 'yj'}."""
     if warped == "yj":
-        return gp_np.yeo_johnson_standardize(y_obs)
+        return gp_np.yeo_johnson_standardize(y_obs, return_lambda=return_lambda)
     z = -np.asarray(y_obs, float)
     std = float(np.std(z, ddof=1)) if len(z) > 1 else 1.0
-    return (z - float(np.mean(z))) / max(std, 1e-9)
+    out = (z - float(np.mean(z))) / max(std, 1e-9)
+    return (out, 1.0) if return_lambda else out
 
 
 def _key_of(x: np.ndarray, q: int = DEFAULT_Q) -> tuple[int, ...]:
@@ -112,7 +113,17 @@ class _Stuck(Exception):
 class _Evaluator:
     """Tracks budget, clean vs noisy evaluations, and noiseless grid-point deduplication."""
 
-    def __init__(self, fn: ProbeFunction, X0: np.ndarray, budget: int, seed: int, snap_grid: bool, dedup: bool = True):
+    def __init__(
+        self,
+        fn: ProbeFunction,
+        X0: np.ndarray,
+        budget: int,
+        seed: int,
+        snap_grid: bool,
+        dedup: bool = True,
+        y_obs0: np.ndarray | None = None,
+        y_clean0: np.ndarray | None = None,
+    ):
         self.fn = fn
         self.budget = int(budget)
         self.snap_grid = bool(snap_grid)
@@ -122,8 +133,17 @@ class _Evaluator:
         self.y_obs: list[float] = []
         self.y_clean: list[float] = []
         self.seen: dict[tuple[int, ...], float] = {}
-        for x in X0[:budget]:
-            self.eval_one(x, force_record=True)
+        if y_obs0 is not None and y_clean0 is not None:
+            for x, vo, vc in zip(X0[:budget], y_obs0[:budget], y_clean0[:budget]):
+                xs = snap_point(x, self.fn, snap_grid=self.snap_grid)
+                self.pts.append(xs)
+                self.y_obs.append(float(vo))
+                self.y_clean.append(float(vc))
+                if self.dedup:
+                    self.seen[_key_of(xs)] = float(vo)
+        else:
+            for x in X0[:budget]:
+                self.eval_one(x, force_record=True)
 
     @property
     def n(self) -> int:
@@ -154,7 +174,14 @@ class _Evaluator:
         return vo
 
 
-def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = False, search: str = "long"):
+def _run_gp(
+    ev: _Evaluator,
+    key: str,
+    warped: str = "yj",
+    fit_noise: bool = False,
+    search: str = "long",
+    trace: dict | None = None,
+):
     """Matérn-5/2 MAP GP with Hvarfner sqrt(d) lengthscale prior and analytic LogEI.
 
     search="short" is the setting of the probes P1-P7. Two runs on the same history then agree (within 10 grid steps) in only 51% of
@@ -163,15 +190,21 @@ def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = Fals
     ls_bounds = (0.01 * math.sqrt(d), 10.0 * math.sqrt(d))
     os_bounds = (0.05, 20.0)
     fallback = np.random.default_rng(seed_of("gp-fb", key))
+    if trace is not None:
+        trace["ls"] = []
+        if warped == "yj":
+            trace["yj_lambda"] = []
     while ev.n < ev.budget:
         X = ev.X_arr
-        z = _warp_y(ev.y_obs_arr, warped=warped)
+        z, lmbda = _warp_y(ev.y_obs_arr, warped=warped, return_lambda=True)
         rng = np.random.default_rng(seed_of(key, ev.n))
+        ls_rec = None
         try:
             ls, var, noise, _ = gp_np.fit_map(
                 X, z, "m52", ls_bounds, os_bounds,
                 noise=1e-6, fit_noise=fit_noise, hvarfner_prior=True, os_prior=True,
             )
+            ls_rec = [round(float(v), 5) for v in ls]
             gp = gp_np.GP(X, z, "m52", ls, var, noise)
             best_z = float(gp.predict(X)[0].max()) if fit_noise else float(z.max())
             if search == "long":
@@ -181,10 +214,14 @@ def _run_gp(ev: _Evaluator, key: str, warped: str = "yj", fit_noise: bool = Fals
             x, _ = gp_np.propose_log_ei(gp, best_z, restarts, raw_n, rng)
         except Exception:
             x = ev.fn.sample_uniform(1, fallback)[0]
+        if trace is not None:
+            trace["ls"].append(ls_rec)
+            if warped == "yj":
+                trace["yj_lambda"].append(round(float(lmbda), 4))
         ev.eval_one(x, force_record=True)
 
 
-def _run_turbo(ev: _Evaluator, key: str):
+def _run_turbo(ev: _Evaluator, key: str, trace: dict | None = None):
     """Pure-NumPy TuRBO-1: local Yeo-Johnson GP + Hvarfner prior + exact joint Cholesky Thompson sampling + restarts."""
     d = ev.fn.dim
     rng = np.random.default_rng(seed_of("turbo", key))
@@ -195,21 +232,30 @@ def _run_turbo(ev: _Evaluator, key: str):
     best_y = float(np.min(ev.y_obs_arr))
     tr_start = 0
     ls_bounds = (0.01 * math.sqrt(d), 10.0 * math.sqrt(d))
+    if trace is not None:
+        trace["ls"] = []
+        trace["tr_len"] = []
+        trace["yj_lambda"] = []
 
     while ev.n < ev.budget:
         X = ev.X_arr[tr_start:]
         y = ev.y_obs_arr[tr_start:]
         in_warmup = len(X) < n_init_tr
+        ls_rec = None
+        lmbda_rec = None
+        L_before = float(L)
         if in_warmup:
             x = ev.fn.sample_uniform(1, rng)[0]
         else:
-            z = _warp_y(y, warped="yj")
+            z, lmbda = _warp_y(y, warped="yj", return_lambda=True)
+            lmbda_rec = round(float(lmbda), 4)
             center = X[int(np.argmin(y))]
             try:
                 ls, var, noise, _ = gp_np.fit_map(
                     X, z, "m52", ls_bounds, (0.05, 20.0),
                     noise=1e-5, fit_noise=(ev.fn.noise_sigma > 0), hvarfner_prior=True, os_prior=True,
                 )
+                ls_rec = [round(float(v), 5) for v in ls]
                 gp = gp_np.GP(X, z, "m52", ls, var, noise)
                 weights = ls / np.exp(np.mean(np.log(np.maximum(ls, 1e-6))))
                 weights = weights / np.prod(weights) ** (1.0 / d)
@@ -239,6 +285,10 @@ def _run_turbo(ev: _Evaluator, key: str):
                 x = C[int(np.argmax(draw))]
             except Exception:
                 x = ev.fn.sample_uniform(1, rng)[0]
+        if trace is not None:
+            trace["ls"].append(ls_rec)
+            trace["tr_len"].append(round(L_before, 5))
+            trace["yj_lambda"].append(lmbda_rec)
         vo = ev.eval_one(x, force_record=True)
         if in_warmup:
             if vo < best_y:
@@ -263,7 +313,7 @@ def _run_turbo(ev: _Evaluator, key: str):
             best_y = float("inf")
 
 
-def _run_bobyqa(ev: _Evaluator, key: str, rhoend: float = 2e-3):
+def _run_bobyqa(ev: _Evaluator, key: str, rhoend: float = 2e-3, trace: dict | None = None):
     """Derivative-free quadratic trust-region interpolation (Py-BOBYQA) with restarts until budget exhaustion.
 
     Default rhoend=2e-3 aligns with Q=1000 grid spacing (1/999 ~= 1e-3), reducing snapping loss by 28%-46%.
@@ -276,7 +326,11 @@ def _run_bobyqa(ev: _Evaluator, key: str, rhoend: float = 2e-3):
     ub = np.ones(d, dtype=float)
     noisy = bool(ev.fn.noise_sigma > 0.0)
     first = True
+    if trace is not None:
+        trace["restarts"] = []
     while ev.n < ev.budget:
+        if trace is not None:
+            trace["restarts"].append(int(ev.n))
         if first:
             x0 = np.clip(ev.pts[int(np.argmin(ev.y_obs))].copy(), 0.0, 1.0)
             rhobeg = 0.15
@@ -355,25 +409,38 @@ def run_optimizer(
     seed: int,
     snap_grid: bool = True,
     gp_search: str = "long",
+    trace: dict | None = None,
+    y_obs0: np.ndarray | None = None,
+    y_clean0: np.ndarray | None = None,
+    key_suffix: str = "",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Run optimizer `opt_name` on `fn` starting from shared `X0`. Returns (X, y_obs, y_clean, elapsed_ms)."""
+    """Run optimizer `opt_name` on `fn` starting from `X0`. Returns (X, y_obs, y_clean, elapsed_ms).
+
+    If `trace` is a dict, populates internal teacher state (e.g., per-proposal `ls`/`yj_lambda`/`tr_len`
+    for GP/TuRBO of length `budget - len(X0)`, or `restarts` for BOBYQA) in place.
+    If `y_obs0` and `y_clean0` are provided, warm-starts from the pre-evaluated history without re-evaluating `X0`.
+    """
     warmup_imports()
     t0 = time.perf_counter()
-    key = f"{fn.fid}|{seed}|{opt_name}|{budget}|{int(snap_grid)}|{fn.noise_mode}:{fn.noise_sigma}"
-    ev = _Evaluator(fn, X0, budget, seed, snap_grid=snap_grid, dedup=True)
+    key = f"{fn.fid}|{seed}|{opt_name}|{budget}|{int(snap_grid)}|{fn.noise_mode}:{fn.noise_sigma}{key_suffix}"
+    ev = _Evaluator(
+        fn, X0, budget, seed, snap_grid=snap_grid, dedup=True,
+        y_obs0=y_obs0, y_clean0=y_clean0,
+    )
+    n_start = ev.n
     try:
         if opt_name == "GP_YJ_LOGEI":
-            _run_gp(ev, key, warped="yj", fit_noise=False, search=gp_search)
+            _run_gp(ev, key, warped="yj", fit_noise=False, search=gp_search, trace=trace)
         elif opt_name == "GP_LOGEI":
-            _run_gp(ev, key, warped="none", fit_noise=False, search=gp_search)
+            _run_gp(ev, key, warped="none", fit_noise=False, search=gp_search, trace=trace)
         elif opt_name == "GP_NOISY_LOGEI":
-            _run_gp(ev, key, warped="yj", fit_noise=True, search=gp_search)
+            _run_gp(ev, key, warped="yj", fit_noise=True, search=gp_search, trace=trace)
         elif opt_name == "TURBO":
-            _run_turbo(ev, key)
+            _run_turbo(ev, key, trace=trace)
         elif opt_name == "BOBYQA":
-            _run_bobyqa(ev, key, rhoend=2e-3)
+            _run_bobyqa(ev, key, rhoend=2e-3, trace=trace)
         elif opt_name == "BOBYQA_1E4":
-            _run_bobyqa(ev, key, rhoend=1e-4)
+            _run_bobyqa(ev, key, rhoend=1e-4, trace=trace)
         elif opt_name == "NM":
             _run_nm(ev, key)
         elif opt_name == "RS":
@@ -386,6 +453,15 @@ def run_optimizer(
         rng = np.random.default_rng(seed_of("pad", key))
         while ev.n < budget:
             ev.eval_one(fn.sample_uniform(1, rng)[0], force_record=True)
+    if trace is not None:
+        want = max(0, budget - n_start)
+        for k_seq in ("ls", "tr_len", "yj_lambda"):
+            if k_seq in trace:
+                seq = trace[k_seq]
+                if len(seq) < want:
+                    seq.extend([None] * (want - len(seq)))
+                elif len(seq) > want:
+                    del seq[want:]
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     X = ev.X_arr[:budget]
@@ -393,3 +469,25 @@ def run_optimizer(
     y_clean = np.asarray(ev.y_clean[:budget], float)
     assert X.shape == (budget, fn.dim), f"{opt_name} returned {X.shape}, expected {(budget, fn.dim)}"
     return X, y_obs, y_clean, elapsed_ms
+
+
+def continue_optimizer(
+    opt_name: str,
+    fn: ProbeFunction,
+    X_prefix: np.ndarray,
+    y_obs_prefix: np.ndarray,
+    y_clean_prefix: np.ndarray,
+    budget: int,
+    seed: int,
+    snap_grid: bool = True,
+    gp_search: str = "long",
+    trace: dict | None = None,
+    switch_tag: str = "switch",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Warm-start `opt_name` from an existing evaluated trajectory prefix up to `budget`."""
+    return run_optimizer(
+        opt_name, fn, X_prefix, budget, seed,
+        snap_grid=snap_grid, gp_search=gp_search, trace=trace,
+        y_obs0=y_obs_prefix, y_clean0=y_clean_prefix,
+        key_suffix=f"|{switch_tag}:{len(X_prefix)}",
+    )

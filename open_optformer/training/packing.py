@@ -159,15 +159,23 @@ def mask_targets(
 
 
 def count_actions(input_ids: torch.Tensor, targets: torch.Tensor, bar_id: int, mask_until_id: int,
-                  close_id: Optional[int] = None, open_id: Optional[int] = None) -> torch.Tensor:
+                  close_id: Optional[int] = None, open_id: Optional[int] = None,
+                  mode_ids: Optional[tuple[int, ...]] = None) -> torch.Tensor:
     """Points with a loss on their first coordinate, i.e. the choices the model is trained to predict (branches included).
-    With a scratchpad (<0>l0,l1&k0,k1) the first coordinate follows close_id, and open_id after | is no point."""
+    With a scratchpad (<0>l0,...,l_{d-1}&k0,...) or mode tokens (<1>..<4>), the first coordinate follows close_id or a
+    mode token, while open_id / mode tokens themselves are not counted as coordinate actions."""
     sep = (input_ids == bar_id) | (input_ids == mask_until_id)
     if close_id is not None:
         sep = sep | (input_ids == close_id)
+    if mode_ids:
+        for mid in mode_ids:
+            sep = sep | (input_ids == mid)
     ok = targets != -100
     if open_id is not None:
         ok = ok & (targets != open_id)
+    if mode_ids:
+        for mid in mode_ids:
+            ok = ok & (targets != mid)
     return (sep & ok).sum()
 
 

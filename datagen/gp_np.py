@@ -134,17 +134,20 @@ class GP:
         return mu, cov
 
 
-def yeo_johnson_standardize(y_min):
+def yeo_johnson_standardize(y_min, return_lambda: bool = False):
     """Adaptive monotone Yeo-Johnson power transform on minimization objective y_min -> standardized maximization target z.
 
     Preserves near-linear metric curvature on Gaussian/symmetric functions (lambda ~ 1) while smoothly compressing
     multi-decade heavy right tails (lambda ~ 0) on polynomial/BBOB-like functions. Strictly order-reversing in y_min.
+    If return_lambda=True, returns (z, lmbda).
     """
     y = np.asarray(y_min, float)
+    lmbda = 1.0
     if len(y) < 4 or float(np.ptp(y)) < 1e-12:
         z = -y
         std = float(np.std(z, ddof=1)) if len(z) > 1 else 1.0
-        return (z - float(np.mean(z))) / max(std, 1e-9)
+        out = (z - float(np.mean(z))) / max(std, 1e-9)
+        return (out, lmbda) if return_lambda else out
     med = float(np.median(y))
     q75, q25 = np.percentile(y, [75.0, 25.0])
     scale = float(max(q75 - q25, np.std(y, ddof=1), 1e-9))
@@ -155,11 +158,14 @@ def yeo_johnson_standardize(y_min):
         w = yeojohnson(r, lmbda=lmbda)
         if not np.isfinite(w).all() or float(np.std(w, ddof=1)) < 1e-12:
             w = r
+            lmbda = 1.0
     except Exception:
         w = r
+        lmbda = 1.0
     z = -w
     std = float(np.std(z, ddof=1))
-    return (z - float(np.mean(z))) / max(std, 1e-9)
+    out = (z - float(np.mean(z))) / max(std, 1e-9)
+    return (out, lmbda) if return_lambda else out
 
 
 _LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)

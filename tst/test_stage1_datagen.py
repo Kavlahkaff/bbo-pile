@@ -28,11 +28,12 @@ VOCAB_STAGE1 = REPO_ROOT / "generate_training_data" / "vocab_size_stage1.txt"
 
 
 def test_stage1_spec_and_disjoint_indices():
-    spec = stage1_spec(smoke=False, seeds_train=3, seeds_eval=3)
+    spec = stage1_spec(smoke=False, seeds_train=2, seeds_eval=3)
     assert spec["stage1_base"] == STAGE1_BASE == 500_000
-    assert spec["seeds_train"] == 3 and spec["seeds_eval"] == 3
+    assert spec["seeds_train"] == 2 and spec["seeds_eval"] == 3
     assert len(spec["proc_families"]) == 14
     assert [4, 100] in spec["bbob_extrap_slices"]
+    assert spec["gp_search"] == "long"
     assert int(VOCAB_STAGE1.read_text().strip()) == 1048
 
     jobs = build_jobs(spec)
@@ -43,13 +44,19 @@ def test_stage1_spec_and_disjoint_indices():
         job_ids.add(j["job_id"])
         by_split[j["split"]].add((j["dim"], j["family"], j["i"]))
 
-    assert len(by_split["train"]) == 14 * (2500 + 2000 + 1500)  # 84,000 train functions
+    assert len(by_split["train"]) == 14 * (8000 + 6000 + 4000)  # 252,000 unique train functions
     assert len(by_split["val"]) == 14 * 3 * 50                  # 2,100 val functions
     assert len(by_split["test_id"]) == 14 * 3 * 50              # 2,100 test_id functions
     assert not (by_split["train"] & by_split["val"])
     assert not (by_split["train"] & by_split["test_id"])
     assert not (by_split["val"] & by_split["test_id"])
     assert all(not fam.startswith("bbob_f") for _, fam, _ in by_split["train"] | by_split["val"] | by_split["test_id"])
+
+    # Custom dims/opts/n_train filtering
+    spec_2d = stage1_spec(dims=[2], opts=["GP_YJ_LOGEI", "BOBYQA", "NM", "RS"], n_train_scale={2: 100})
+    assert spec_2d["train_slices"] == [[2, 50, 100]]
+    assert spec_2d["eval_slices"] == [[2, 50]]
+    assert spec_2d["tags"] == ["GP", "BOBYQA", "NM", "RS"]
 
 
 @pytest.mark.parametrize("dim,budget,n_init", [(2, 50, 7), (4, 75, 11), (6, 100, 15)])
@@ -325,3 +332,40 @@ def test_end_to_end_stage1_pipeline(tmp_path):
     assert chk_report["distinct_header_tokenizations_per_dim"] == {"d2": 1, "d4": 1, "d6": 1}
     assert chk_report[str(exp_prefix)]["max_tokens"] <= 1536
     assert chk_report[str(exp_noprefix)]["max_tokens"] <= 1536
+
+
+def test_native_state_logging_and_warm_start_continuation():
+    from probe.landscapes import ProbeFunction
+    from probe.optimizers import continue_optimizer, initial_design, run_optimizer
+
+    fn = ProbeFunction("gp_rff", 530001, dim=2)
+    X0 = initial_design(fn, seed=0, snap_grid=True)
+    n0 = len(X0)
+    budget = 20
+
+    # 1. GP_YJ_LOGEI logs ls and yj_lambda of exact length budget - n0
+    gp_trace = {}
+    X_gp, yo_gp, yc_gp, _ = run_optimizer("GP_YJ_LOGEI", fn, X0, budget, seed=0, gp_search="short", trace=gp_trace)
+    assert len(gp_trace["ls"]) == budget - n0
+    assert len(gp_trace["yj_lambda"]) == budget - n0
+    assert all(isinstance(v, list) and len(v) == 2 and all(x > 0 for x in v) for v in gp_trace["ls"] if v is not None)
+    assert sum(v is not None for v in gp_trace["ls"]) >= budget - n0 - 1
+
+    # 2. TURBO logs ls, tr_len, yj_lambda of exact length budget - n0
+    tb_trace = {}
+    run_optimizer("TURBO", fn, X0, budget, seed=0, trace=tb_trace)
+    assert len(tb_trace["ls"]) == budget - n0
+    assert len(tb_trace["tr_len"]) == budget - n0
+    assert len(tb_trace["yj_lambda"]) == budget - n0
+    assert all(v > 0 for v in tb_trace["tr_len"])
+
+    # 3. Warm-start continuation preserves prefix exactly and continues to budget
+    h = n0 + 5
+    sw_trace = {}
+    X_sw, yo_sw, yc_sw, _ = continue_optimizer(
+        "BOBYQA", fn, X_gp[:h], yo_gp[:h], yc_gp[:h], budget, seed=0, trace=sw_trace,
+    )
+    assert X_sw.shape == (budget, 2)
+    assert np.allclose(X_sw[:h], X_gp[:h])
+    assert np.allclose(yc_sw[:h], yc_gp[:h])
+    assert sw_trace["restarts"][0] == h

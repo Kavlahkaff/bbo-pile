@@ -59,6 +59,10 @@ class SyneTuneData(DataModule):
         self.bar_id = self._single(tokenizer, "|")
         try:
             self._scratch_ids = {"close_id": self._single(tokenizer, "&"), "open_id": self._single(tokenizer, "<0>")}
+            try:
+                self._scratch_ids["mode_ids"] = tuple(self._single(tokenizer, f"<{i}>") for i in (1, 2, 3, 4))
+            except ValueError:
+                pass
         except ValueError:
             self._scratch_ids = {}
         if self.packed:

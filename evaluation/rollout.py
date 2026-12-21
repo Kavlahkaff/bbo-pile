@@ -13,7 +13,7 @@ import torch
 from datagen.functions import FAMILIES, FAMILIES_V3, HELD_OUT, Function, seed_of
 from datagen.generate import BASE, N_TEST, N_VAL, SEEDS
 from datagen.optimizers import TRIALS, initial_design
-from evaluation.prompt import SCRATCH_CLOSE, SCRATCH_OPEN, make_history
+from evaluation.prompt import MODE_TOKENS, SCRATCH_CLOSE, SCRATCH_OPEN, make_history, scratch_text
 from open_optformer.history import MARKER
 
 
@@ -32,7 +32,8 @@ class Student:
     """scratch: the model was trained to write the GP's length scales before every GP point (variant log_marker_ls); with tag
     GP every point is then preceded by the forced <0>, two sampled numbers and the forced &, and these stay in the history."""
 
-    def __init__(self, checkpoint_dir, marker=False, temperature=1.0, temp_first=None, temp_switch=0, scratch=False):
+    def __init__(self, checkpoint_dir, marker=False, temperature=1.0, temp_first=None, temp_switch=0,
+                 scratch=False, scratch_on_best=False, mode_temp=0.0):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model, self.tok = load_model(checkpoint_dir, self.device)
         self.numbers = torch.tensor([self.tok.token_to_id(str(i)) for i in range(1000)], device=self.device)
@@ -43,10 +44,15 @@ class Student:
         pieces = [self.tok.processor.id_to_piece(i) for i in self.tok.encode(MARKER, bos=False).tolist()]
         has = [x for x in pieces if x != "\u2581"] == [MARKER]          # sentencepiece may emit a word boundary first
         assert has == marker, f"marker is {marker}, but the checkpoint's tokenizer {'has' if has else 'lacks'} {MARKER}"
-        self.scratch = scratch
-        if scratch:
-            one = lambda t: [i for i in self.tok.encode(t, bos=False).tolist() if self.tok.processor.id_to_piece(i) != "\u2581"]
+        self.scratch = bool(scratch or scratch_on_best)
+        self.scratch_on_best = bool(scratch_on_best)
+        self.mode_temp = float(mode_temp)
+        one = lambda t: [i for i in self.tok.encode(t, bos=False).tolist() if self.tok.processor.id_to_piece(i) != "\u2581"]
+        if self.scratch:
             (self.open,), (self.close,) = one(SCRATCH_OPEN), one(SCRATCH_CLOSE)
+        if self.scratch_on_best:
+            self.mode_names = ["GP", "NM"]
+            self.mode_ids = torch.tensor([one(MODE_TOKENS[m])[0] for m in self.mode_names], device=self.device)
 
     def temp_at(self, proposal_idx):
         """Sampling temperature for proposal index `proposal_idx` (0 = first proposal after initial design)."""
@@ -58,18 +64,19 @@ class Student:
         return self.tok.encode(h.get_prompt(), bos=False).tolist()
 
     @torch.no_grad()
-    def _logits(self, ids):
-        """Logits of the 1000 numbers as next token (sequences of different length are right-padded; attention is causal)."""
+    def _logits(self, ids, subset=None):
+        """Logits of `subset` (default: the 1000 numbers) as next token."""
         n = [len(s) for s in ids]
         x = torch.zeros((len(ids), max(n)), dtype=torch.long)
         for j, s in enumerate(ids):
             x[j, :n[j]] = torch.tensor(s)
         assert max(n) <= self.model.max_seq_length, "prompt longer than the model's context"
-        return self.model(x.to(self.device))[torch.arange(len(ids)), torch.tensor(n) - 1][:, self.numbers].float().cpu()
+        toks = self.numbers if subset is None else subset
+        return self.model(x.to(self.device))[torch.arange(len(ids)), torch.tensor(n) - 1][:, toks].float().cpu()
 
-    def _sample(self, ids, gens, temps=None):
-        """One number per sequence."""
-        logits = self._logits(ids)
+    def _sample(self, ids, gens, temps=None, subset=None):
+        """One token index in `subset` per sequence."""
+        logits = self._logits(ids, subset=subset)
         out = []
         for j in range(len(ids)):
             t = self.temperature if temps is None else temps[j]
@@ -80,10 +87,11 @@ class Student:
                 out.append(int(torch.multinomial(p, 1, generator=gens[j])))
         return out
 
-    def with_scratch(self, ids, tags, sample):
-        """Appends a scratchpad to the prompts of tag GP. sample(ids, rows) -> one number for each of the rows.
-        Returns the prompts and the codes written (None for the other tags)."""
-        rows = [j for j, t in enumerate(tags) if self.scratch and t == "GP"]
+    def with_scratch(self, ids, tags, sample, active_modes=None):
+        """Appends a scratchpad to prompts whose active optimizer is GP. sample(ids, rows) -> one number per row.
+        Returns the prompts and the codes written (None for other tags/modes)."""
+        eff = tags if active_modes is None else active_modes
+        rows = [j for j, t in enumerate(eff) if self.scratch and t == "GP"]
         codes = [None] * len(ids)
         if not rows:
             return ids, codes
@@ -97,14 +105,38 @@ class Student:
                 codes[j].append(int(a))
         return ids, codes
 
-    def next_points(self, contexts, gens, temps=None, codes_out=None):
+    def next_points(self, contexts, gens, temps=None, codes_out=None, active_modes=None, mode_out=None):
         """contexts: (tag, k, y, n_init[, notes]). One sampled next point [k0, k1] per context.
-        codes_out: a list that receives the scratchpad codes written before each point (None without scratchpad)."""
+        codes_out: receives note str or scratchpad codes written before each point (None if none)."""
         ids = [self.prompt(*c) for c in contexts]
-        ids, codes = self.with_scratch(ids, [c[0] for c in contexts], lambda ids, rows: self._sample(
-            [ids[j] for j in rows], [gens[j] for j in rows], None if temps is None else [temps[j] for j in rows]))
+        tags = [c[0] for c in contexts]
+        modes = list(tags) if active_modes is None else list(active_modes)
+        mode_prefix = [""] * len(ids)
+        if self.scratch_on_best:
+            m_rows = [j for j, c in enumerate(contexts) if c[0] == "BEST" and len(c[1]) == c[3]]
+            if m_rows:
+                picks = self._sample(
+                    [ids[j] for j in m_rows],
+                    [gens[j] for j in m_rows],
+                    [self.mode_temp] * len(m_rows),
+                    subset=self.mode_ids,
+                )
+                for j, p_i in zip(m_rows, picks):
+                    m_name = self.mode_names[p_i]
+                    modes[j] = m_name
+                    ids[j] = ids[j] + [int(self.mode_ids[p_i])]
+                    mode_prefix[j] = MODE_TOKENS[m_name]
+        if mode_out is not None:
+            mode_out.extend(modes)
+        ids, codes = self.with_scratch(ids, tags, lambda ids, rows: self._sample(
+            [ids[j] for j in rows], [gens[j] for j in rows], None if temps is None else [temps[j] for j in rows]),
+            active_modes=modes)
         if codes_out is not None:
-            codes_out.extend(codes)
+            for mp, c in zip(mode_prefix, codes):
+                if mp or c is not None:
+                    codes_out.append(mp + (scratch_text(c) if c is not None else "") if mp else c)
+                else:
+                    codes_out.append(None)
         k0 = self._sample(ids, gens, temps)
         ids = [s + [int(self.numbers[a]), self.comma] for s, a in zip(ids, k0)]
         return [list(p) for p in zip(k0, self._sample(ids, gens, temps))]
@@ -118,7 +150,8 @@ class Student:
         Returns per job (k, y)."""
         K = [np.rint(initial_design(f.i, s) * 999).astype(int).tolist() for f, s, _ in jobs]
         n0 = [len(k) for k in K]
-        N = [{} for _ in jobs]                                          # scratchpads written so far, per run
+        N = [{} for _ in jobs]                                          # notes / scratchpads written so far, per run
+        active_modes = [t for _, _, t in jobs]
         Y = [f(np.array(k) / 999).tolist() for (f, _, _), k in zip(jobs, K)]
         labels = [()] * len(jobs) if reps is None else [("rep", r) for r in reps]
         gens = [torch.Generator().manual_seed(seed_of("student", f.fid, s, t, *l) % 2**31) for (f, s, t), l in zip(jobs, labels)]
@@ -127,9 +160,17 @@ class Student:
             if not live:
                 break
             temps = [self.temp_at(len(K[j]) - n0[j]) for j in live]
-            codes = []
-            pts = self.next_points([(jobs[j][2], K[j], Y[j], n0[j], N[j]) for j in live], [gens[j] for j in live], temps, codes)
-            for j, p, c in zip(live, pts, codes):
+            codes, new_modes = [], []
+            pts = self.next_points(
+                [(jobs[j][2], K[j], Y[j], n0[j], N[j]) for j in live],
+                [gens[j] for j in live],
+                temps,
+                codes,
+                active_modes=[active_modes[j] for j in live],
+                mode_out=new_modes,
+            )
+            for j, p, c, m in zip(live, pts, codes, new_modes):
+                active_modes[j] = m
                 if c is not None:
                     N[j][len(K[j])] = c
                 K[j].append(p)
@@ -155,6 +196,8 @@ def main(argv=None):
     ap.add_argument("--tags", nargs="+", default=["GP", "NM", "RS", "BEST"])
     ap.add_argument("--marker", action="store_true", help="model trained with the end of the initial design marked")
     ap.add_argument("--scratch", action="store_true", help="model writes the GP's length scales before a GP point")
+    ap.add_argument("--scratch_on_best", action="store_true", help="v4 unified mode token + length scales on GP-mode BEST")
+    ap.add_argument("--mode_temp", type=float, default=0.0, help="temperature for move-1 mode token with --scratch_on_best (0 = greedy)")
     ap.add_argument("--split", choices=["test", "val"], default="test", help="function split to roll out on")
     ap.add_argument("--families", nargs="+", default=list(FAMILIES_V3), choices=FAMILIES, help="families to evaluate")
     ap.add_argument("--functions", type=int, default=200, help="functions per family")
@@ -181,7 +224,10 @@ def main(argv=None):
                 pass
         if not open(out, "rb").read().endswith(b"\n"):
             open(out, "a").write("\n")                             # a line cut by a time limit
-    student = Student(a.checkpoint_dir, a.marker, a.temperature, a.temp_first, a.temp_switch, a.scratch)
+    student = Student(
+        a.checkpoint_dir, a.marker, a.temperature, a.temp_first, a.temp_switch,
+        a.scratch, scratch_on_best=a.scratch_on_best, mode_temp=a.mode_temp,
+    )
     t0 = time.time()
     jobs = [(fam, i, sd, tag) for fam, i in fns for sd in range(seeds) for tag in a.tags
             if (f"{fam}-{i}", sd, tag) not in done]

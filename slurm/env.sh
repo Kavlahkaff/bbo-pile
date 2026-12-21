@@ -41,6 +41,7 @@ RUN_SUFFIX=${RUN_SUFFIX-}              # of the model, when only the training di
 SHUFFLE_PREFIXES=${SHUFFLE_PREFIXES:-0} # GP imitation (datagen/augment_gp.py, compile_traces.py): shuffled prefix lines per GP run
 K_SAMPLES=${K_SAMPLES:-0}              # draws of the teacher at the last step of GP prefix lines (0: one)
 SCRATCH=${SCRATCH:-0}                  # 1: the teacher's length scales before every GP proposal (GP tag)
+SCRATCH_ON_BEST=${SCRATCH_ON_BEST:-0}  # 1: also emit mode tokens + length scales on GP-won BEST (v4 log_marker_ls_best)
 DART=${DART:-0}                        # 1: add the GP runs with injected mistakes
 GP_EXTRAS=${GP_EXTRAS:-$WORK/gp_extras}
 MODEL=${MODEL:-qwen3_30M}
@@ -64,9 +65,15 @@ if [[ $N_PREFIXES != 0 ]]; then COMPILE_ARGS+=(--n_prefixes "$N_PREFIXES"); fi
 if [[ $SHUFFLE_PREFIXES != 0 ]]; then COMPILE_ARGS+=(--shuffle_prefixes "$SHUFFLE_PREFIXES"); fi
 if [[ $K_SAMPLES != 0 ]]; then COMPILE_ARGS+=(--k_samples "$K_SAMPLES"); fi
 if [[ $SCRATCH == 1 ]]; then COMPILE_ARGS+=(--scratch); fi
+if [[ $SCRATCH_ON_BEST == 1 ]]; then COMPILE_ARGS+=(--scratch_on_best); fi
 if [[ $DART == 1 ]]; then COMPILE_ARGS+=(--dart); fi
-if [[ $K_SAMPLES != 0 || $SCRATCH == 1 || $DART == 1 ]]; then COMPILE_ARGS+=(--gp_extras "$GP_EXTRAS"); fi
-STUDENT_ARGS=(); [[ $SCRATCH == 1 ]] && STUDENT_ARGS=(--scratch)   # rollouts and diagnosis of a scratchpad model
+if [[ $K_SAMPLES != 0 || $SCRATCH == 1 || $SCRATCH_ON_BEST == 1 || $DART == 1 ]]; then COMPILE_ARGS+=(--gp_extras "$GP_EXTRAS"); fi
+STUDENT_ARGS=()
+if [[ $SCRATCH_ON_BEST == 1 ]]; then
+  STUDENT_ARGS=(--scratch --scratch_on_best --mode_temp "${MODE_TEMP:-0.0}")
+elif [[ $SCRATCH == 1 ]]; then
+  STUDENT_ARGS=(--scratch)
+fi
 PREPROCESS_ARGS=(--block_size "$BLOCK_SIZE")
 if [[ $PACK == 1 ]]; then PREPROCESS_ARGS+=(--pack); elif [[ -n $PAD_TOKEN_ID ]]; then PREPROCESS_ARGS+=(--pad_to_block); fi
 TRAIN_EXTRA_ARGS=()

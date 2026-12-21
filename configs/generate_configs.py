@@ -46,6 +46,7 @@ def parse_args():
     ap.add_argument("--packed", action="store_true", help="blocks hold several whole runs (preprocess_data.py --pack)")
     ap.add_argument("--prefix_loss", choices=["all", "last"], default="all", help="last: prefix lines train their last point only")
     ap.add_argument("--warmup", type=float, default=0.1, help="share of steps used for LR warm-up")
+    ap.add_argument("--save_checkpoints", type=int, default=10, help="number of periodic checkpoints to save during training")
     ap.add_argument("--min_tokens_per_param", type=float, default=2.0, help="skip budgets below this ratio")
     ap.add_argument("--initial_checkpoint_dir", default=None, help="for fine-tuning runs (e.g. R -> O)")
     ap.add_argument("--wandb_project", default=None)
@@ -91,7 +92,7 @@ def generate_configs(args):
                         new_config['train']['log_interval'] = math.ceil(number_of_steps / 200)
                         new_config['train']['lr_warmup_steps'] = ws
                         new_config['train']['micro_batch_size'] = bsz
-                        new_config['train']['save_interval'] = math.ceil(number_of_steps / 10)  # 10 checkpoints
+                        new_config['train']['save_interval'] = math.ceil(number_of_steps / max(1, int(args.save_checkpoints)))
                         new_config['eval']['interval'] = math.ceil(number_of_steps / 50)
 
                         run_name = (f"{args.run_prefix}{model_name}_token_{name}_lr_{lr_name}_bsz_{bsz}_ws_{ws}"

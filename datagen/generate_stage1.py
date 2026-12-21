@@ -45,11 +45,11 @@ SPLIT_OFFSETS = {
     "train": 30_000,
 }
 
-# Validated Stage-1 defaults (3 seeds/function across 84K train functions)
+# Validated Stage-1 defaults: 252K unique train functions x 2 seeds (504K runs/opt across d in {2, 4, 6})
 TRAIN_SLICES: list[tuple[int, int, int]] = [
-    (2, 50, 2500),
-    (4, 75, 2000),
-    (6, 100, 1500),
+    (2, 50, 8000),
+    (4, 75, 6000),
+    (6, 100, 4000),
 ]
 EVAL_SLICES: list[tuple[int, int]] = [(2, 50), (4, 75), (6, 100)]
 BBOB_SLICES: list[tuple[int, int]] = [(2, 50), (4, 75), (4, 100), (6, 100)]
@@ -102,13 +102,15 @@ def check_stage1_deps(strict: bool = False) -> dict[str, str]:
 def stage1_spec(
     *,
     smoke: bool = False,
-    seeds_train: int = 3,
+    seeds_train: int = 2,
     seeds_eval: int = 3,
     include_bbob: bool = True,
     opts: list[str] | None = None,
+    dims: list[int] | None = None,
     n_train_scale: dict[int, int] | None = None,
     n_eval: int | None = None,
     budget_override: dict[int, int] | None = None,
+    gp_search: str = "long",
 ) -> dict[str, Any]:
     """Return canonical Stage-1 corpus specification shared by generate_stage1 and check_stage1."""
     use_opts = list(STAGE1_OPTS if opts is None else opts)
@@ -130,8 +132,11 @@ def stage1_spec(
         tr_counts = {d: n for d, _, n in TRAIN_SLICES}
         ev_count = EVAL_FUNCS_PER_FAM
 
+    if dims is not None:
+        keep_dims = {int(d) for d in dims}
+        tr_counts = {d: n for d, n in tr_counts.items() if d in keep_dims}
     if n_train_scale is not None:
-        tr_counts = {int(d): int(n) for d, n in n_train_scale.items()}
+        tr_counts = {int(d): int(n) for d, n in n_train_scale.items() if (dims is None or int(d) in {int(x) for x in dims})}
     if n_eval is not None:
         ev_count = int(n_eval)
 
@@ -167,6 +172,7 @@ def stage1_spec(
         "bbob_slices": [list(x) for x in bbob_slices],
         "bbob_extrap_slices": extrap,
         "n_eval": ev_count,
+        "gp_search": str(gp_search),
     }
 
 
@@ -179,6 +185,7 @@ def build_jobs(spec: dict[str, Any]) -> list[dict[str, Any]]:
     s_tr = int(spec["seeds_train"])
     s_ev = int(spec["seeds_eval"])
     n_eval = int(spec["n_eval"])
+    gp_search = str(spec.get("gp_search", "long"))
 
     # 1. Held-out BBOB-24 functions
     for j in range(n_eval):
@@ -194,6 +201,7 @@ def build_jobs(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "budget": int(budget),
                     "seeds": s_ev,
                     "opts": opts,
+                    "gp_search": gp_search,
                 })
 
     # 2. In-distribution test and validation splits
@@ -211,6 +219,7 @@ def build_jobs(spec: dict[str, Any]) -> list[dict[str, Any]]:
                         "budget": int(budget),
                         "seeds": s_ev,
                         "opts": opts,
+                        "gp_search": gp_search,
                     })
 
     # 3. Training split (interleaved by j, dim, family so jobs[task::n_tasks] balances runtime uniformly)
@@ -230,6 +239,7 @@ def build_jobs(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "budget": int(budget),
                     "seeds": s_tr,
                     "opts": opts,
+                    "gp_search": gp_search,
                 })
 
     return jobs
@@ -250,8 +260,11 @@ def _run_unit(job: dict[str, Any]) -> tuple[str, list[str]]:
         X0 = initial_design(fn, sd, snap_grid=True)
         n_init = int(len(X0))
         for opt_name in job["opts"]:
+            trace: dict[str, Any] = {}
             X, _y_obs, y_clean, _elapsed_ms = run_optimizer(
                 opt_name, fn, X0, budget, sd, snap_grid=True,
+                gp_search=str(job.get("gp_search", "long")),
+                trace=trace,
             )
             k = np.rint(np.clip(X, 0.0, 1.0) * (DEFAULT_Q - 1)).astype(int).tolist()
             lr = fn.log_regret(y_clean)
@@ -277,8 +290,24 @@ def _run_unit(job: dict[str, Any]) -> tuple[str, list[str]]:
                 "auc_floor3": round(float(np.maximum(lr, -3.0).mean()), 5),
                 "below_lo": below_lo,
             }
+            if trace:
+                rec["state"] = trace
             lines.append(json.dumps(rec))
     return job["job_id"], lines
+
+
+def _parse_n_train(raw: str | None) -> dict[int, int] | None:
+    """Parse '2:4000,4:3000,6:2250' -> {2: 4000, 4: 3000, 6: 2250}."""
+    if not raw:
+        return None
+    out: dict[int, int] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        d_s, n_s = item.split(":", 1)
+        out[int(d_s.strip())] = int(n_s.strip())
+    return out
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -287,8 +316,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--task", type=int, default=0, help="Shard index (0..n_tasks-1)")
     ap.add_argument("--n_tasks", type=int, default=1, help="Total number of shards")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="Worker processes per shard")
-    ap.add_argument("--seeds_train", type=int, default=3, help="Seeds per training function (default: 3)")
+    ap.add_argument("--seeds_train", type=int, default=2, help="Seeds per training function (default: 2)")
     ap.add_argument("--seeds_eval", type=int, default=3, help="Seeds per val/test function (default: 3)")
+    ap.add_argument("--dims", default=None, help="Comma-separated dimensions to generate (e.g. '2,4,6' or '2')")
+    ap.add_argument("--opts", default=None, help="Comma-separated optimizer names (default: STAGE1_OPTS)")
+    ap.add_argument("--n_train", default=None, help="Per-dim train functions/family override, e.g. '2:4000,4:3000,6:2250'")
+    ap.add_argument("--gp_search", choices=["long", "short"], default="long", help="GP acquisition search budget")
     ap.add_argument("--smoke", action="store_true", help="Compact smoke corpus for fast end-to-end verification")
     ap.add_argument("--no_bbob", action="store_true", help="Skip held-out BBOB-24 functions")
     ap.add_argument("--strict_deps", action="store_true", help="Fail loudly if ioh or Py-BOBYQA is missing")
@@ -299,11 +332,17 @@ def main(argv: list[str] | None = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     backend_info = check_stage1_deps(strict=a.strict_deps)
 
+    dims_list = [int(x.strip()) for x in a.dims.split(",") if x.strip()] if a.dims else None
+    opts_list = [x.strip() for x in a.opts.split(",") if x.strip()] if a.opts else None
     spec = stage1_spec(
         smoke=a.smoke,
         seeds_train=a.seeds_train,
         seeds_eval=a.seeds_eval,
         include_bbob=not a.no_bbob,
+        opts=opts_list,
+        dims=dims_list,
+        n_train_scale=_parse_n_train(a.n_train),
+        gp_search=a.gp_search,
     )
     if a.task == 0:
         meta = {"spec": spec, "backends": backend_info, "n_tasks": a.n_tasks}

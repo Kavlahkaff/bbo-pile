@@ -1,0 +1,141 @@
+#!/bin/bash
+# Capella login node, repo root, after Stage-1 prepare on Barnard:
+#   Submits Stage-1 training -> multi-D rollouts (afterany) -> analyze_stage1 (afterok).
+#
+# Examples:
+#   DRY=1 TIER=1 bash slurm/submit_stage1_gpu.sh
+#   SMOKE=1 bash slurm/submit_stage1_gpu.sh            # 50M smoke train + smoke rollout on all 6 variants
+#   TIER=1 bash slurm/submit_stage1_gpu.sh             # Core 30M 5-arm factorial (2 seeds each = 10 runs)
+#   TIER=1B bash slurm/submit_stage1_gpu.sh            # 80M scaling on 4 core arms (2 seeds = 8 runs)
+#   TIER=2 bash slurm/submit_stage1_gpu.sh             # s1_noprefix + 5M scaling + seed 2 (10 runs)
+#   RUNS="s1_base qwen3_30M 11.0B 1e-3 0" bash slurm/submit_stage1_gpu.sh
+set -euo pipefail
+[[ -f slurm/stage1_train.sbatch ]] || { echo "run from the repo root" >&2; exit 1; }
+mkdir -p logs
+
+export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
+export CORPUS=${CORPUS:-$WORK/corpus}
+export SLURM_ACCOUNT=${SLURM_ACCOUNT:-p_neurasearch}
+SBATCH_ARGS=(--account="$SLURM_ACCOUNT")
+if [[ -n ${SLURM_PARTITION:-} ]]; then SBATCH_ARGS+=(--partition="$SLURM_PARTITION"); fi
+if [[ -n ${SLURM_QOS:-} ]]; then SBATCH_ARGS+=(--qos="$SLURM_QOS"); fi
+
+export TEMP=${TEMP:-1.0}
+export MODE_TEMP=${MODE_TEMP:-0.0}
+export SCRATCH_STRIDE=${SCRATCH_STRIDE:-5}
+export SAVE_CKPTS=${SAVE_CKPTS:-3}
+
+if [[ ${SMOKE:-0} == 1 ]]; then
+  export WORK=${WORK_OVERRIDE:-/data/horse/ws/luth474h-fmbo/stage1_v1_smoke}
+  export CORPUS=$WORK/corpus
+  DEFAULT_RUNS="s1_base qwen3_30M 50M 1e-3 0
+s1_noprefix qwen3_30M 50M 1e-3 0
+s1_mode qwen3_30M 50M 1e-3 0
+s1_mode_ls qwen3_30M 50M 1e-3 0
+s1_switch qwen3_30M 50M 1e-3 0
+s1_switch_ls qwen3_30M 50M 1e-3 0"
+  TRAIN_TIME_OVERRIDE=${TRAIN_TIME:-00:30:00}
+  ROLLOUT_TIME_OVERRIDE=${ROLLOUT_TIME:-00:30:00}
+else
+  case "${TIER:-1}" in
+    1)
+      DEFAULT_RUNS="s1_base qwen3_30M 11.0B 1e-3 0
+s1_base qwen3_30M 11.0B 1e-3 1
+s1_mode qwen3_30M 11.0B 1e-3 0
+s1_mode qwen3_30M 11.0B 1e-3 1
+s1_mode_ls qwen3_30M 11.6B 1e-3 0
+s1_mode_ls qwen3_30M 11.6B 1e-3 1
+s1_switch qwen3_30M 12.8B 1e-3 0
+s1_switch qwen3_30M 12.8B 1e-3 1
+s1_switch_ls qwen3_30M 13.6B 1e-3 0
+s1_switch_ls qwen3_30M 13.6B 1e-3 1"
+      ;;
+    1B)
+      DEFAULT_RUNS="s1_base qwen3_80M 11.0B 5e-4 0
+s1_base qwen3_80M 11.0B 5e-4 1
+s1_mode_ls qwen3_80M 11.6B 5e-4 0
+s1_mode_ls qwen3_80M 11.6B 5e-4 1
+s1_switch qwen3_80M 12.8B 5e-4 0
+s1_switch qwen3_80M 12.8B 5e-4 1
+s1_switch_ls qwen3_80M 13.6B 5e-4 0
+s1_switch_ls qwen3_80M 13.6B 5e-4 1"
+      ;;
+    2)
+      DEFAULT_RUNS="s1_noprefix qwen3_30M 11.0B 1e-3 0
+s1_noprefix qwen3_30M 11.0B 1e-3 1
+s1_base qwen3_5M 6.0B 5e-3 0
+s1_base qwen3_5M 6.0B 5e-3 1
+s1_switch_ls qwen3_5M 6.6B 5e-3 0
+s1_switch_ls qwen3_5M 6.6B 5e-3 1
+s1_base qwen3_30M 11.0B 1e-3 2
+s1_mode_ls qwen3_30M 11.6B 1e-3 2
+s1_switch qwen3_30M 12.8B 1e-3 2
+s1_switch_ls qwen3_30M 13.6B 1e-3 2"
+      ;;
+    *)
+      echo "unknown TIER=${TIER} (use 1, 1B, 2, or set RUNS=...)" >&2; exit 1 ;;
+  esac
+  TRAIN_TIME_OVERRIDE=${TRAIN_TIME:-}
+  ROLLOUT_TIME_OVERRIDE=${ROLLOUT_TIME:-}
+fi
+
+configure_variant() {
+  export VARIANT=$1 MODEL=$2 TOKENS=$3 LR=$4 MODEL_SEED=$5
+  export MODE_TOKENS=0 MODE_STRIDE=0 NATIVE_SCRATCH=0 MAX_SEQ_LENGTH=1536 BSZ=16
+  case "$VARIANT" in
+    s1_base|s1_noprefix) ;;
+    s1_mode)
+      export MODE_TOKENS=1 MODE_STRIDE=0 ;;
+    s1_mode_ls)
+      export MODE_TOKENS=1 MODE_STRIDE=0 NATIVE_SCRATCH=1 MAX_SEQ_LENGTH=2048 BSZ=12 ;;
+    s1_switch)
+      export MODE_TOKENS=1 MODE_STRIDE=5 ;;
+    s1_switch_ls)
+      export MODE_TOKENS=1 MODE_STRIDE=5 NATIVE_SCRATCH=1 MAX_SEQ_LENGTH=2048 BSZ=12 ;;
+    *)
+      echo "unknown Stage-1 variant: $VARIANT" >&2; exit 1 ;;
+  esac
+  export RUN="${VARIANT}_${MODEL}_${TOKENS}_lr${LR}_s${MODEL_SEED}"
+  export DATA="$WORK/tokenized_dataset/stage1_v1/$VARIANT"
+  export CKPT="$WORK/checkpoints/stage1_v1/$RUN"
+  export ROLLOUTS="$WORK/rollouts_stage1"
+  export REPORTS="$WORK/reports_stage1"
+}
+
+while read -r -a r; do
+  [[ ${#r[@]} == 5 ]] || continue
+  configure_variant "${r[@]}"
+
+  found=
+  for p in "$CKPT" "$REPORTS/$RUN.txt" "$WORK/submitted_stage1/$RUN"; do
+    if [[ -e $p ]]; then found=$p; break; fi
+  done
+  if [[ -n $found ]]; then echo "skipped $RUN: exists $found"; continue; fi
+
+  for s in train valid; do
+    if [[ ${DRY:-0} != 1 && ! -f $DATA/$s/index.json ]]; then
+      echo "missing $DATA/$s/index.json — run Barnard stage1 prepare first" >&2; exit 1
+    fi
+  done
+
+  # Capella timing with generous 1.8x margin, capped at 48h walltime
+  case "$MODEL" in
+    qwen3_80M) rate=0.95; def_rtime=16:00:00 ;;
+    qwen3_30M) rate=0.75; def_rtime=10:00:00 ;;
+    *)         rate=0.40; def_rtime=06:00:00 ;;
+  esac
+  limit=${TRAIN_TIME_OVERRIDE:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); h = int(t * u * r * 1.8 + 2.999); if (h > 48) h = 48; printf "%02d:00:00", h }')}
+  rtime=${ROLLOUT_TIME_OVERRIDE:-$def_rtime}
+
+  if [[ ${DRY:-0} == 1 ]]; then
+    echo "[DRY] $RUN | seq=$MAX_SEQ_LENGTH bsz=$BSZ mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | train=$limit rollouts=$rtime"
+    continue
+  fi
+
+  mkdir -p "$WORK/submitted_stage1" "$ROLLOUTS" "$REPORTS"
+  mkdir "$WORK/submitted_stage1/$RUN"
+  t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="s1-tr-$RUN" slurm/stage1_train.sbatch </dev/null); t=${t%%;*}
+  b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="s1-ro-$RUN" --dependency=afterany:"$t" slurm/stage1_rollouts.sbatch </dev/null); b=${b%%;*}
+  a=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="01:00:00" --job-name="s1-an-$RUN" --dependency=afterok:"$b" slurm/stage1_analyze.sbatch </dev/null); a=${a%%;*}
+  echo "$RUN: train=$t -> rollouts=$b -> analyze=$a"
+done < <(tr ';' '\n' <<< "${RUNS:-$DEFAULT_RUNS}" | sed '/^ *$/d')

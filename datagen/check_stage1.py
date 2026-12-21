@@ -182,6 +182,9 @@ def check_corpus(
     n_total = 0
     n_below_lo = 0
     n_bbob_leakage = 0
+    state_counts: Counter[str] = Counter()
+    ls_steps_total: Counter[str] = Counter()
+    ls_steps_none: Counter[str] = Counter()
 
     for rec in read(corpus_path):
         n_total += 1
@@ -225,6 +228,29 @@ def check_corpus(
             errors.append(f"n_init={n_init} outside [{n_lo}, {n_hi}] for {key}")
         if not all(math.isfinite(float(v)) for v in y) or not all(math.isfinite(float(v)) for v in lr):
             errors.append(f"non-finite y or lr for {key}")
+
+        state = rec.get("state")
+        if isinstance(state, dict):
+            state_counts[opt] += 1
+            want_steps = budget - n_init
+            for s_key in ("ls", "tr_len", "yj_lambda"):
+                if s_key in state:
+                    seq = state[s_key]
+                    if not isinstance(seq, list) or len(seq) != want_steps:
+                        errors.append(f"state.{s_key} length mismatch for {key}: got {len(seq) if isinstance(seq, list) else type(seq).__name__}, want {want_steps}")
+                    elif s_key == "ls":
+                        ls_steps_total[opt] += len(seq)
+                        for entry in seq:
+                            if entry is None:
+                                ls_steps_none[opt] += 1
+                            elif not isinstance(entry, list) or len(entry) != dim or any((not math.isfinite(float(v))) or float(v) <= 0 for v in entry):
+                                errors.append(f"invalid state.ls entry for {key}: {entry}")
+                                break
+                    elif s_key == "tr_len":
+                        for entry in seq:
+                            if entry is not None and ((not math.isfinite(float(entry))) or float(entry) <= 0):
+                                errors.append(f"invalid state.tr_len entry for {key}: {entry}")
+                                break
 
         if rec.get("below_lo", False):
             n_below_lo += 1
@@ -282,6 +308,15 @@ def check_corpus(
     }
     bbob_summary = _compute_bbob_summary(bbob_rows, extrap_slices, expected_tags)
 
+    state_summary = {
+        opt: {
+            "records_with_state": int(state_counts[opt]),
+            "ls_steps": int(ls_steps_total[opt]),
+            "ls_none_rate": round(ls_steps_none[opt] / ls_steps_total[opt], 5) if ls_steps_total[opt] else None,
+        }
+        for opt in sorted(state_counts)
+    }
+
     ok = len(errors) == 0 and n_total > 0
     return {
         "ok": ok,
@@ -289,6 +324,7 @@ def check_corpus(
         "n_records": n_total,
         "bbob_leakage_count": n_bbob_leakage,
         "below_lo_rate": round(below_lo_rate, 6),
+        "state_summary": state_summary,
         "errors": errors,
         "split_summaries": split_summaries,
         "held_out_bbob": bbob_summary,
@@ -337,7 +373,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("corpus", help="Path to Stage-1 corpus directory")
     ap.add_argument("--smoke", action="store_true", help="Validate against smoke spec if corpus_spec.json is absent")
-    ap.add_argument("--seeds_train", type=int, default=3)
+    ap.add_argument("--seeds_train", type=int, default=2)
     ap.add_argument("--seeds_eval", type=int, default=3)
     ap.add_argument("--no_bbob", action="store_true")
     ap.add_argument("--max_below_lo_rate", type=float, default=0.01)

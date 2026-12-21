@@ -38,7 +38,15 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from datagen.functions import HELD_OUT, seed_of  # noqa: E402
 from datagen.optimizers import WINNER  # noqa: E402
-from evaluation.prompt import SCRATCH_OPEN, make_history, scratch_text  # noqa: E402
+from evaluation.prompt import (  # noqa: E402
+    MODE_TOKENS,
+    SCRATCH_OPEN,
+    SCRATCH_OPTS,
+    make_history,
+    note_text,
+    quantize_ls_dim,
+    scratch_text,
+)
 
 FILES = {"train": "train", "val": "valid"}
 
@@ -66,12 +74,12 @@ def tags(t: dict[str, Any], winner: str | None = None) -> list[str]:
 def prefix_line(tag: str, k, y, m: int, n_init: int | None, dim: int | None = None, scratch=None, order=None,
                 notes=None) -> str:
     """Exact inference-matched prefix: history 0..m-1 normalized on y[:m], followed by target action k[m].
-    order: the history in this order (a permutation of 0..m-1); notes: {position in the history: length-scale codes};
-    scratch: the codes written before the target."""
+    order: the history in this order (a permutation of 0..m-1); notes: {position in the history: str or codes};
+    scratch: the pre-formatted str or scratchpad codes written before the target."""
     d = int(dim) if dim is not None else len(k[0])
     target = ",".join(str(v) for v in k[m])
     hk, hy = (k[:m], y[:m]) if order is None else ([k[i] for i in order], [y[i] for i in order])
-    pad = "" if scratch is None else scratch_text(scratch)
+    pad = "" if (scratch is None or scratch == "") else note_text(scratch)
     return make_history(tag, hk, hy, n_init, dim=d, notes=notes).get_prompt() + pad + target
 
 
@@ -110,37 +118,87 @@ def with_meta(text: str, meta: dict) -> str:
     return text + "\t" + json.dumps(meta, separators=(",", ":")) if meta else text
 
 
-def lines_of(t: dict[str, Any], a, winner: str | None = None, extras: dict | None = None) -> list[str]:
+def lines_of(t: dict[str, Any], a, winner: str | None = None, extras: dict | None = None,
+             emit_best: bool = True) -> list[str]:
     """Emit full trajectory lines + optional inference-matched prefix lines (train split only).
-    extras: the "alts" record of datagen/augment_gp.py for a GP run (a DART run carries its own), or None."""
+    extras: the "alts" record of datagen/augment_gp.py for a GP run (a DART run carries its own), or None.
+    emit_best: if False on a base record (e.g. a hybrid wins BEST on this family), omit the BEST copy."""
     n_init = t["n_init"] if a.marker else None
     d = _record_dim(t)
-    dart = "noloss" in t                                               # a GP run with injected mistakes (augment_gp.py)
+    kind = t.get("kind")
+    switching = kind in ("hybrid", "recovery")
+    dart = ("noloss" in t) and not switching                           # legacy GP DART run (augment_gp.py)
     noloss = t.get("noloss") or []
-    x = t if dart else (extras or {})                                  # where ls and the draws per step are
-    ls = x.get("ls")
+    x = t if dart else (extras or {})                                  # where legacy ls and branch draws are
+    legacy_ls = x.get("ls")
+    native_ls = (t.get("state") or {}).get("ls")
     n0 = t["n_init"]
-    k_samples, scratch = getattr(a, "k_samples", 0), getattr(a, "scratch", False)
+    k_samples = getattr(a, "k_samples", 0)
+    scratch = getattr(a, "scratch", False)
+    scratch_on_best = getattr(a, "scratch_on_best", False)
+    native_scratch = getattr(a, "native_scratch", False)
+    scratch_stride = max(1, int(getattr(a, "scratch_stride", 1 if (scratch or scratch_on_best) else 5)))
+    mode_tokens = getattr(a, "mode_tokens", False) or scratch_on_best
+    mode_stride = int(getattr(a, "mode_stride", 0))
     include_init, n_prefixes = getattr(a, "include_init_prefix", False), getattr(a, "n_prefixes", 0)
     seed, train = getattr(a, "seed", 0), t.get("split", "train") == "train"
 
-    def notes(tag, upto, codes=None):
-        """Scratchpads before the proposals n0 .. upto - 1 of a line of this tag."""
-        codes = ls if codes is None else codes
-        if not (scratch and tag == "GP" and t["opt"] == "GP" and codes is not None):
-            return None
-        return {n0 + i: c for i, c in enumerate(codes[:upto - n0])}
+    def active_opt_at(step: int) -> str:
+        if switching:
+            return t["opt_from"] if step < int(t["switch_at"]) else t["opt_to"]
+        return t["opt"]
 
-    def last(tag, m, meta):
-        """Branches and the scratchpad of the last point m of a GP prefix line."""
-        if tag != "GP" or t["opt"] != "GP" or not train or not x:
-            return None
-        step = x.get("steps", {}).get(str(m))
-        if step is not None and k_samples > 1:
-            meta["branches"] = step["alts"][:k_samples - 1]
-        return ls[m - n0] if scratch and ls is not None else None
+    def step_note(tag: str, step: int) -> str:
+        """Mode token and/or length-scale scratchpad written before proposal `step` (>= n0)."""
+        if step < n0:
+            return ""
+        rel = step - n0
+        opt_cur = active_opt_at(step)
+        parts: list[str] = []
+        # 1. Explicit mode token on BEST
+        if mode_tokens and tag == "BEST" and opt_cur in MODE_TOKENS:
+            if (mode_stride > 0 and rel % mode_stride == 0) or (mode_stride == 0 and rel == 0):
+                parts.append(MODE_TOKENS[opt_cur])
+        # 2. Length-scale scratchpad
+        if native_scratch:
+            if opt_cur in SCRATCH_OPTS and (tag in SCRATCH_OPTS or tag == "BEST") and rel % scratch_stride == 0:
+                raw_ls = native_ls[rel] if (isinstance(native_ls, list) and rel < len(native_ls)) else None
+                parts.append(scratch_text(quantize_ls_dim(raw_ls, d)))
+        elif (scratch or scratch_on_best) and legacy_ls is not None and rel < len(legacy_ls):
+            allow_tag = (tag == "GP") or (scratch_on_best and tag == "BEST")
+            if allow_tag and opt_cur == "GP":
+                parts.append(scratch_text(legacy_ls[rel]))
+        return "".join(parts)
 
-    run_tags = ["GP"] if dart else tags(t, winner)                     # additions are lines of tag GP only
+    def notes(tag: str, upto: int, codes=None):
+        """Notes dict {step: str or codes} before proposals n0 .. upto - 1."""
+        if codes is not None:
+            if not (scratch and tag == "GP" and t["opt"] == "GP"):
+                return None
+            return {n0 + i: c for i, c in enumerate(codes[:upto - n0])}
+        out_n = {}
+        for step in range(n0, upto):
+            s = step_note(tag, step)
+            if s:
+                out_n[step] = s
+        return out_n or None
+
+    def last(tag: str, m: int, meta: dict):
+        """Branches and the note string before the last point m of a prefix line."""
+        if tag == "GP" and t["opt"] == "GP" and train and x and not switching:
+            step = x.get("steps", {}).get(str(m))
+            if step is not None and k_samples > 1:
+                meta["branches"] = step["alts"][:k_samples - 1]
+        s = step_note(tag, m)
+        return s if s else None
+
+    if switching:
+        run_tags = ["BEST"]
+    elif dart:
+        run_tags = ["GP"]
+    else:
+        run_tags = tags(t, winner) if emit_best else [t["opt"]]
+
     out = []
     for tag in run_tags:
         meta = {"noloss": noloss} if noloss else {}
@@ -152,7 +210,7 @@ def lines_of(t: dict[str, Any], a, winner: str | None = None, extras: dict | Non
                 pad = last(tag, m, meta)
                 out.append(with_meta(prefix_line(tag, t["k"], t["y"], m, n_init, dim=d, scratch=pad, notes=notes(tag, m)), meta))
     n_shuffle = getattr(a, "shuffle_prefixes", 0)
-    if n_shuffle > 0 and train and t["opt"] == "GP" and not dart:
+    if n_shuffle > 0 and train and t["opt"] == "GP" and not dart and not switching:
         for m in shuffle_steps(t, n_shuffle, seed):
             order = shuffled_order(t, m, seed)
             meta = {"loss": "last"}
@@ -237,10 +295,42 @@ def load_extras(path: Path, a) -> tuple[dict, list]:
     return alts, dart
 
 
-def records(path: Path, dart: list):
+def _scan_switching_hybrids(switching_dir: Path) -> dict[tuple[int, str], dict[str, float]]:
+    """Scan sw_*.jsonl hybrid records -> {(dim, fam): {hybrid_name: mean_lr}}."""
+    acc: dict[tuple[int, str, str], list[float]] = defaultdict(lambda: [0.0, 0.0])
+    for f in sorted(switching_dir.glob("sw_*.jsonl")):
+        with open(f) as fh:
+            for line in fh:
+                r = json.loads(line)
+                if r.get("split") != "train" or r.get("kind") != "hybrid":
+                    continue
+                hname = r.get("hybrid_name") or f"{r['opt_from']}->{r['opt_to']}"
+                a = acc[(_record_dim(r), r["family"], hname)]
+                a[0] += float(r.get("mean_lr", float(np.mean(r["lr"]))))
+                a[1] += 1.0
+    out: dict[tuple[int, str], dict[str, float]] = defaultdict(dict)
+    for (dim, fam, hname), (tot, cnt) in acc.items():
+        out[(dim, fam)][hname] = round(tot / max(cnt, 1.0), 4)
+    return dict(out)
+
+
+def load_switching(path: Path, a) -> list[dict[str, Any]]:
+    """Load companion switching shard sw_NNNNN.jsonl matching traj_NNNNN.jsonl."""
+    sw_dir = getattr(a, "switching_dir", None)
+    if not sw_dir:
+        return []
+    f = Path(sw_dir) / path.name.replace("traj_", "sw_")
+    if not f.exists():
+        raise FileNotFoundError(f"no switching shard {f}: run datagen/generate_switching.py first")
+    return [json.loads(line) for line in open(f) if line.strip()]
+
+
+def records(path: Path, dart: list, switching_recs: list | None = None):
     for line in open(path):
         yield json.loads(line)
     yield from dart
+    if switching_recs:
+        yield from switching_recs
 
 
 def process(job):
@@ -249,9 +339,10 @@ def process(job):
     n: Counter[str] = Counter()
     line_stats: Counter[str] = Counter()
     alts, dart = load_extras(Path(path), a)
-    need = getattr(a, "k_samples", 0) > 1 or getattr(a, "scratch", False)
+    sw_recs = load_switching(Path(path), a)
+    need = getattr(a, "k_samples", 0) > 1 or getattr(a, "scratch", False) or getattr(a, "scratch_on_best", False)
     with open(f"{part}.train", "w") as tr, open(f"{part}.val", "w") as va:
-        for t in records(Path(path), dart):
+        for t in records(Path(path), dart, sw_recs):
             split = t["split"]
             if split not in FILES:
                 continue
@@ -259,22 +350,42 @@ def process(job):
             assert fam not in HELD_OUT, "held-out family in train / val"
             assert not fam.startswith("bbob_f"), "BBOB family in train / val"
             dim = _record_dim(t)
-            w = winners[(dim, fam)]["winner"]
-            regular_gp = t["opt"] == "GP" and "noloss" not in t
+            winfo = winners[(dim, fam)]
+            w = winfo["winner"]
+            best_policy = winfo.get("best_policy", w)
+            kind = t.get("kind")
+            is_sw = kind in ("hybrid", "recovery")
+            # For hybrids, only emit under BEST on families where this hybrid won best_policy
+            if kind == "hybrid":
+                hname = t.get("hybrid_name") or f"{t['opt_from']}->{t['opt_to']}"
+                if hname != best_policy:
+                    continue
+            # On train, if a hybrid wins BEST for this family, base records emit only their own optimizer tag
+            emit_best = True
+            if (not is_sw) and split == "train" and best_policy != w:
+                emit_best = False
+            regular_gp = (not is_sw) and t["opt"] == "GP" and "noloss" not in t
             x = alts.get((t["fid"], t["seed"])) if regular_gp else None
             if need and x is None and split == "train" and regular_gp:
                 raise KeyError(f"no extras for {t['fid']} seed {t['seed']}")
-            emitted = lines_of(t, a, winner=w, extras=x)
-            if "noloss" in t:
+            emitted = lines_of(t, a, winner=w, extras=x, emit_best=emit_best)
+            if (not is_sw) and "noloss" in t:
                 line_stats[f"{split}_dart_runs"] += 1
-            n_full = 1 if "noloss" in t else len(tags(t, w))   # a DART run has only its GP line
+            if kind == "hybrid":
+                line_stats[f"{split}_hybrid_runs"] += 1
+            elif kind == "recovery":
+                line_stats[f"{split}_recovery_runs"] += 1
+            n_full = 1 if (is_sw or "noloss" in t) else (len(tags(t, w)) if emit_best else 1)
             fh = tr if split == "train" else va
             for idx_l, l in enumerate(emitted):
                 fh.write(l + "\n")
                 tag = l.split("algorithm:")[1].split(",")[0]
                 n[f"{split}_{fam}_{tag}"] += 1
                 if tag == "BEST":
-                    n[f"{split}_{fam}_BEST_from_{t['opt']}"] += 1
+                    src_lbl = (t.get("hybrid_name") or f"{t['opt_from']}->{t['opt_to']}") if kind == "hybrid" else (
+                        f"recovery_{t['opt_from']}->{t['opt_to']}" if kind == "recovery" else t["opt"]
+                    )
+                    n[f"{split}_{fam}_BEST_from_{src_lbl}"] += 1
                 line_stats[f"{split}_d{dim}"] += 1
                 if split == "train":
                     line_stats["train_full" if idx_l < n_full else "train_prefix"] += 1
@@ -301,12 +412,19 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--gp_extras", default=None, help="output of datagen/augment_gp.py (needed by --k_samples, --scratch, --dart)")
     ap.add_argument("--shuffle_prefixes", type=int, default=0, help="shuffled prefix lines per GP run (loss on the last point)")
     ap.add_argument("--k_samples", type=int, default=0, help="draws of the teacher at the last step of the GP prefix lines")
-    ap.add_argument("--scratch", action="store_true", help="the teacher's length scales before every GP proposal (GP tag)")
+    ap.add_argument("--scratch", action="store_true", help="legacy v4: teacher length scales before every GP proposal (GP tag)")
+    ap.add_argument("--scratch_on_best", action="store_true", help="legacy v4: also emit mode tokens + length scales on GP-won BEST")
     ap.add_argument("--dart", action="store_true", help="add the GP runs with injected mistakes")
+    ap.add_argument("--mode_tokens", action="store_true", help="emit explicit mode tokens <1>..<4> on BEST lines")
+    ap.add_argument("--mode_stride", type=int, default=0, help="emit mode token on BEST every M proposals (0 = move 1 only)")
+    ap.add_argument("--native_scratch", action="store_true", help="Stage-1: emit length-scale scratchpad from rec['state']['ls'] (train & val)")
+    ap.add_argument("--scratch_stride", type=int, default=5, help="stride for --native_scratch (default: 5)")
+    ap.add_argument("--switching_dir", default=None, help="Stage-1 companion switching dir (sw_*.jsonl) from generate_switching.py")
+    ap.add_argument("--hybrid_margin", type=float, default=0.025, help="minimum mean_lr gain for a phase-hybrid to replace static winner under BEST")
     ap.add_argument("--workers", type=int, default=mp.cpu_count())
     a = ap.parse_args(argv)
-    if (a.k_samples > 1 or a.scratch or a.dart) and not a.gp_extras:
-        ap.error("--k_samples, --scratch and --dart need --gp_extras")
+    if (a.k_samples > 1 or a.scratch or a.scratch_on_best or a.dart) and not a.gp_extras:
+        ap.error("--k_samples, --scratch, --scratch_on_best and --dart need --gp_extras")
     if a.gp_extras:
         check_extras(a)
 
@@ -316,10 +434,26 @@ def main(argv: list[str] | None = None) -> None:
     if not files:
         sys.exit(f"no traj_*.jsonl in {a.corpus}")
 
-    # Pass 1: family winners across all shards
+    # Pass 1: family winners across all shards (+ optional phase-hybrid comparison)
     winners = family_winners(files, a.workers)
+    if a.switching_dir:
+        hyb_means = _scan_switching_hybrids(Path(a.switching_dir))
+        for key, winfo in winners.items():
+            static_w = winfo["winner"]
+            static_lr = winfo["mean_lr"][static_w]
+            hdict = hyb_means.get(key, {})
+            winfo["hybrid_mean_lr"] = hdict
+            best_policy = static_w
+            if hdict:
+                best_h = min(hdict, key=hdict.get)
+                if static_lr - hdict[best_h] >= a.hybrid_margin:
+                    best_policy = best_h
+                    winfo["hybrid_lead"] = round(static_lr - hdict[best_h], 4)
+            winfo["best_policy"] = best_policy
     for (dim, fam), w in winners.items():
-        print(f"d={dim} {fam:24} winner {w['winner']:7} lead {w['lead']} over {w['runner_up']}", file=sys.stderr)
+        bp = w.get("best_policy", w["winner"])
+        extra_s = f" best_policy={bp}" if bp != w["winner"] else ""
+        print(f"d={dim} {fam:24} winner {w['winner']:7} lead {w['lead']} over {w['runner_up']}{extra_s}", file=sys.stderr)
 
     # Pass 2: parallel shard export
     parts = [out / f"_part{n:05d}" for n in range(len(files))]
@@ -359,10 +493,12 @@ def main(argv: list[str] | None = None) -> None:
             "train_loss_last": int(line_stats.get("train_loss_last", 0)),
             "train_scratch": int(line_stats.get("train_scratch", 0)),
             "train_dart_runs": int(line_stats.get("train_dart_runs", 0)),
+            "train_hybrid_runs": int(line_stats.get("train_hybrid_runs", 0)),
+            "train_recovery_runs": int(line_stats.get("train_recovery_runs", 0)),
             "by_split_dim": {
                 k: int(v) for k, v in sorted(line_stats.items())
                 if k not in ("train_full", "train_prefix", "train_branches", "train_loss_last", "train_scratch")
-                and not k.endswith("_dart_runs")
+                and not k.endswith("_runs")
             },
         },
         "block_tokens_per_epoch": {
