@@ -9,7 +9,17 @@ case "$1" in
   cpu) MODULES=$MODULES_CPU; VENV=$VENV_CPU ;;
   gpu) MODULES=$MODULES_GPU; VENV=$VENV_GPU ;;
 esac
-module load $MODULES
+export LMOD_IGNORE_CACHE=1
+for _lmod_try in 1 2 3 4 5; do
+  if module load $MODULES; then
+    break
+  fi
+  if [[ $_lmod_try == 5 ]]; then
+    echo "[FATAL] module load failed after 5 attempts: $MODULES" >&2
+    exit 1
+  fi
+  sleep $(( (RANDOM % 5) + 2 ))
+done
 [[ -f $VENV/bin/activate ]] || { echo "[FATAL] no venv $VENV (set it in slurm/env.sh)" >&2; exit 1; }
 source "$VENV/bin/activate"
 if [[ $1 == gpu ]] && ! nvidia-smi &>/dev/null; then echo "[FATAL] no GPU visible (submit from Capella or Alpha)" >&2; exit 1; fi

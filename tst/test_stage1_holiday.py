@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from datagen import generate_switching
+from datagen import check_stage1, generate_switching, verify_stage1_dataset
 from datagen.generate_stage1 import _run_unit, build_jobs, stage1_spec
 from evaluation import analyze_stage1, rollout_stage1
 from evaluation.prompt import (
@@ -305,7 +305,58 @@ def test_stage1_switching_variants_packing_rollout_and_analyze(tmp_path):
         pos_wrong_start += 1
     assert int(masked_tgt[0, pos_wrong_start - 1]) == -100
 
-    # 5. End-to-end CPU rollout_stage1 + analyze_stage1 on tiny random checkpoint
+    # 5. End-to-end verify_stage1_dataset across corpus + check_report + switching + 6 exports + packed LitData
+    chk_rep = check_stage1.check_corpus(corpus_dir, spec=spec)
+    assert chk_rep["ok"]
+    (tmp_path / "check_report.json").write_text(json.dumps(chk_rep, indent=2) + "\n")
+
+    # Stage expected $WORK layout for verify_stage1_dataset
+    work_tok = tmp_path / "tokenizer_stage1"
+    work_tok.mkdir(exist_ok=True)
+    for f in tok_dir.iterdir():
+        (work_tok / f.name).write_bytes(f.read_bytes())
+    exp_root = tmp_path / "export"
+    exp_root.mkdir(exist_ok=True)
+    for name, ed in exports.items():
+        (exp_root / name).symlink_to(ed)
+
+    # Pack all 6 variants into tokenized_dataset/stage1_v1/<variant> via preprocess_data.py
+    from generate_training_data import preprocess_data
+
+    for name, vspec in verify_stage1_dataset.VARIANT_SPECS.items():
+        data_out = tmp_path / "tokenized_dataset" / "stage1_v1" / name
+        preprocess_data.main([
+            "--input_path", str(exp_root / name),
+            "--output_path", str(data_out),
+            "--tokenizer_dir", str(work_tok),
+            "--block_size", str(vspec["seq_len"] + 1),
+            "--pack",
+            "--pad_id", "2",
+            "--num_workers", "1",
+        ])
+
+    vrep, vmd = verify_stage1_dataset.verify_workspace(
+        tmp_path, list(verify_stage1_dataset.VARIANT_SPECS.keys()), n_blocks_check=8, prefix_spot_checks=20,
+    )
+    assert vrep["ok"], f"verify_workspace failed: {vrep['errors']}"
+    assert vrep["switching_corpus"]["prefix_spot_checked"] > 0
+    assert vrep["switching_corpus"]["prefix_spot_mismatches"] == 0
+    assert vrep["variants"]["s1_switch_ls"]["packed"]["noloss_tokens_seen"] > 0
+    assert vrep["variants"]["s1_switch_ls"]["packed"]["switch_mode_tokens_supervised"] > 0
+    assert "## 5. Packed Recovery Block Token-Level Loss Masking" in vmd
+
+    # Negative test: injecting a <0> scratchpad into s1_base must cause verify_workspace to fail loudly
+    bad_base_train = exports["s1_base"] / "train.txt"
+    orig_base_txt = bad_base_train.read_text()
+    try:
+        bad_base_train.write_text(orig_base_txt.replace("INIT", "INIT<0>10,20&", 1))
+        bad_rep, _ = verify_stage1_dataset.verify_workspace(tmp_path, ["s1_base"], n_blocks_check=2)
+        assert not bad_rep["ok"]
+        assert any("unexpected <0>" in e for e in bad_rep["errors"])
+    finally:
+        bad_base_train.write_text(orig_base_txt)
+
+    # 6. End-to-end CPU rollout_stage1 + analyze_stage1 on tiny random checkpoint
     ckpt_dir = tmp_path / "tiny_ckpt"
     _make_tiny_ckpt(ckpt_dir, tok_dir, max_seq_length=2048)
 

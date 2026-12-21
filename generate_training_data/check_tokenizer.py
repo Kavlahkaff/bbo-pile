@@ -162,10 +162,28 @@ def main(argv=None):
         block_total = int(len(lines) * args.max_seq_length)
         non_pad_frac = real_total / block_total if block_total > 0 else 0.0
 
+        # Also verify valid.txt round-trip & max_seq_length if present
+        val_rt_fail, val_eos, val_max = 0, 0, 0
+        val_path = Path(d) / "valid.txt"
+        if val_path.exists():
+            vlines = [l.split("\t", 1)[0] for l in val_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            vsample = rnd.sample(vlines, min(args.sample, len(vlines))) if vlines else []
+            for line in vsample[: args.n]:
+                if tok.decode(tok.encode(line, bos=False)) != line:
+                    val_rt_fail += 1
+            for line in vsample:
+                vids = tok.encode(line, bos=False)
+                val_max = max(val_max, len(vids))
+                if eos_id >= 0 and int((vids == eos_id).any()):
+                    val_eos += 1
+
         report[str(d)] = {
             "lines": len(lines),
             "roundtrip_failures": rt_fail,
             "eos_in_lines": eos_found,
+            "valid_roundtrip_failures": val_rt_fail,
+            "valid_eos_in_lines": val_eos,
+            "valid_max_tokens": val_max,
             "tokens_per_line": stats,
             "tokens_per_line_by_dim": stats_by_dim,
             "max_tokens": int(max(lens_overall)),
@@ -173,7 +191,14 @@ def main(argv=None):
             "block_tokens_per_epoch": block_total,
             "non_pad_fraction": round(non_pad_frac, 4),
         }
-        ok &= rt_fail == 0 and eos_found == 0 and max(lens_overall) <= args.max_seq_length
+        ok &= (
+            rt_fail == 0
+            and eos_found == 0
+            and max(lens_overall) <= args.max_seq_length
+            and val_rt_fail == 0
+            and val_eos == 0
+            and val_max <= args.max_seq_length
+        )
 
     # Verify prefix boundary concatenation across all observed dimensions (default d=2 if empty)
     check_dims = sorted(seen_dims) if seen_dims else [2]
@@ -184,16 +209,26 @@ def main(argv=None):
     report["prefix_boundary_failures"] = boundary_fail
     ok &= not boundary_fail
 
-    # the scratchpad of GP points (variant log_marker_ls): |<0>l0,l1&k0,k1 must stay these single tokens
+    # Scratchpad (<0>...&) and explicit mode-token (<1>..<4>) boundaries across 2D, 4D, 6D
     scratch_fail = []
     if "INIT" in symbols:
-        for case in ("|<0>123,4&56,789", "INIT<0>0,999&10,0"):
+        cases = [
+            ("|<0>123,4&56,789", ["|", "<0>", "123", ",", "4", "&", "56", ",", "789"]),
+            ("INIT<0>0,999&10,0", ["INIT", "<0>", "0", ",", "999", "&", "10", ",", "0"]),
+            ("INIT<2>12,34", ["INIT", "<2>", "12", ",", "34"]),
+            ("|<4>0,999", ["|", "<4>", "0", ",", "999"]),
+            ("INIT<1><0>12,34&56,78", ["INIT", "<1>", "<0>", "12", ",", "34", "&", "56", ",", "78"]),
+            ("|<3><0>1,2,3,4&5,6,7,8", ["|", "<3>", "<0>", "1", ",", "2", ",", "3", ",", "4", "&", "5", ",", "6", ",", "7", ",", "8"]),
+            (
+                "INIT<1><0>1,2,3,4,5,6&10,20,30,40,50,60",
+                ["INIT", "<1>", "<0>", "1", ",", "2", ",", "3", ",", "4", ",", "5", ",", "6", "&", "10", ",", "20", ",", "30", ",", "40", ",", "50", ",", "60"],
+            ),
+        ]
+        for case, want in cases:
             pieces = [tok.processor.id_to_piece(int(i)) for i in tok.encode(case, bos=False)]
             pieces = [x for x in pieces if x != "\u2581"]
-            want = [case[:case.index("<")]] + ["<0>", case.split(">")[1].split(",")[0], ",",
-                                               case.split(",")[1].split("&")[0], "&", case.split("&")[1].split(",")[0], ",", case.split(",")[-1]]
             if pieces != want:
-                scratch_fail.append({"case": case, "pieces": pieces})
+                scratch_fail.append({"case": case, "want": want, "pieces": pieces})
     report["scratch_boundary_failures"] = scratch_fail
     ok &= not scratch_fail
 
