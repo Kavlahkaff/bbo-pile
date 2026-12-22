@@ -11,7 +11,15 @@
 #SBATCH --output=logs/%x-%A_%a.out
 # Capella. Multi-D Stage-1 closed-loop rollouts on test_id + test_bbob (including (4,100) extrap). Resumable.
 set -euo pipefail
+export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
+export CORPUS=${CORPUS:-$WORK/corpus}
+_RUN=${RUN:-}
+_CKPT=${CKPT:-}
+_ROLLOUTS=${ROLLOUTS:-}
 source slurm/common.sh gpu
+export RUN=${_RUN:-${VARIANT}_${MODEL}_${TOKENS}_lr${LR}_s${MODEL_SEED}}
+export CKPT=${_CKPT:-$WORK/checkpoints/stage1_v1/$RUN}
+export ROLLOUTS=${_ROLLOUTS:-$WORK/rollouts_stage1}
 [[ -f $CKPT/final/lit_model.pth ]] || { echo "[FATAL] no final model in $CKPT: training failed" >&2; exit 1; }
 
 EXTRA_ARGS=()

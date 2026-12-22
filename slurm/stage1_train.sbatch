@@ -10,10 +10,14 @@
 #SBATCH --output=logs/%x-%j.out
 # Capella. Trains $MODEL on Stage-1 LitData variant $VARIANT -> $CKPT.
 set -euo pipefail
+export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
+_RUN=${RUN:-}
+_CKPT=${CKPT:-}
 source slurm/common.sh gpu
+export RUN=${_RUN:-${VARIANT}_${MODEL}_${TOKENS}_lr${LR}_s${MODEL_SEED}}
+export CKPT=${_CKPT:-$WORK/checkpoints/stage1_v1/$RUN}
 export LITDATA_POSIX_FAST=0
 
-export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
 TOK=$WORK/tokenizer_stage1
 VOCAB_SIZE=$(cat generate_training_data/vocab_size_stage1.txt)
 SAVE_CKPTS=${SAVE_CKPTS:-3}

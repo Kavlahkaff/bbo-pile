@@ -11,9 +11,13 @@
 set -euo pipefail
 export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
 export CORPUS=${CORPUS:-$WORK/corpus}
-export ROLLOUTS=${ROLLOUTS:-$WORK/rollouts_stage1}
-export REPORTS=${REPORTS:-$WORK/reports_stage1}
+_RUN=${RUN:-}
+_ROLLOUTS=${ROLLOUTS:-}
+_REPORTS=${REPORTS:-}
 source slurm/common.sh cpu
+export RUN=${_RUN:-${VARIANT}_${MODEL}_${TOKENS}_lr${LR}_s${MODEL_SEED}}
+export ROLLOUTS=${_ROLLOUTS:-$WORK/rollouts_stage1}
+export REPORTS=${_REPORTS:-$WORK/reports_stage1}
 
 mkdir -p "$REPORTS"
 MANIFEST="$WORK/export/$VARIANT/manifest.json"
