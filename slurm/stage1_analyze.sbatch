@@ -7,15 +7,20 @@
 #SBATCH --mem=16G
 #SBATCH --time=01:00:00
 #SBATCH --output=logs/%x-%j.out
-# Capella/Barnard. Summarizes finished Stage-1 rollouts against teacher baselines -> $REPORTS/$RUN.txt & .json.
+# Barnard. Summarizes finished Stage-1 rollouts against teacher baselines -> $REPORTS/$RUN.txt & .json.
 set -euo pipefail
-source slurm/common.sh gpu
+export WORK=${WORK:-/data/horse/ws/luth474h-fmbo/stage1_v1}
+export CORPUS=${CORPUS:-$WORK/corpus}
+export ROLLOUTS=${ROLLOUTS:-$WORK/rollouts_stage1}
+export REPORTS=${REPORTS:-$WORK/reports_stage1}
+source slurm/common.sh cpu
 
+mkdir -p "$REPORTS"
 MANIFEST="$WORK/export/$VARIANT/manifest.json"
 MAN_ARG=(); [[ -f $MANIFEST ]] && MAN_ARG=(--manifest "$MANIFEST")
 
 python -m evaluation.analyze_stage1 \
   --corpus "$CORPUS" \
-  --rollouts "$ROLLOUTS/${RUN}_*.jsonl" \
+  --rollouts "$ROLLOUTS/${RUN}_[0-9]*.jsonl" \
   "${MAN_ARG[@]}" \
   --out "$REPORTS/$RUN.txt"

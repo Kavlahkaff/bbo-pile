@@ -1,6 +1,7 @@
 #!/bin/bash
 # Capella login node, repo root, after Stage-1 prepare on Barnard:
-#   Submits Stage-1 training -> multi-D rollouts (afterany) -> analyze_stage1 (afterok).
+#   Submits Stage-1 training -> multi-D rollouts (afterany).
+#   Run slurm/submit_stage1_analyze.sh on Barnard once rollouts finish (Capella is GPU-only).
 #
 # Examples:
 #   DRY=1 TIER=1 bash slurm/submit_stage1_gpu.sh
@@ -136,6 +137,5 @@ while read -r -a r; do
   mkdir "$WORK/submitted_stage1/$RUN"
   t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="s1-tr-$RUN" slurm/stage1_train.sbatch </dev/null); t=${t%%;*}
   b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="s1-ro-$RUN" --dependency=afterany:"$t" slurm/stage1_rollouts.sbatch </dev/null); b=${b%%;*}
-  a=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="01:00:00" --job-name="s1-an-$RUN" --dependency=afterok:"$b" slurm/stage1_analyze.sbatch </dev/null); a=${a%%;*}
-  echo "$RUN: train=$t -> rollouts=$b -> analyze=$a"
+  echo "$RUN: train=$t -> rollouts=$b"
 done < <(tr ';' '\n' <<< "${RUNS:-$DEFAULT_RUNS}" | sed '/^ *$/d')
