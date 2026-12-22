@@ -33,13 +33,21 @@ fi
 if [[ ${SMOKE:-0} == 1 ]]; then
   EXTRA_ARGS+=(--smoke)
 fi
+if [[ -n ${ROLLOUT_N_EVAL:-} ]]; then
+  EXTRA_ARGS+=(--n_eval "$ROLLOUT_N_EVAL")
+fi
+
+DEF_BATCH=128
+if [[ ${MODEL:-} == qwen3_80M ]]; then DEF_BATCH=64; fi
 
 python -m evaluation.rollout_stage1 \
   --checkpoint_dir "$CKPT/final" \
   --corpus "$CORPUS" \
   --splits ${ROLLOUT_SPLITS:-test_id test_bbob} \
+  --tags ${ROLLOUT_TAGS:-GP BOBYQA TURBO NM BEST} \
+  --seeds "${ROLLOUT_SEEDS:-1}" \
   --temperature "${TEMP:-1.0}" \
-  --batch "${ROLLOUT_BATCH:-32}" \
+  --batch "${ROLLOUT_BATCH:-$DEF_BATCH}" \
   --shard "$SLURM_ARRAY_TASK_ID/$SLURM_ARRAY_TASK_COUNT" \
   --output "$ROLLOUTS/${RUN}_$SLURM_ARRAY_TASK_ID.jsonl" \
   "${EXTRA_ARGS[@]}"

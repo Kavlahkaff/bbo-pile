@@ -26,6 +26,9 @@ export TEMP=${TEMP:-1.0}
 export MODE_TEMP=${MODE_TEMP:-0.0}
 export SCRATCH_STRIDE=${SCRATCH_STRIDE:-5}
 export SAVE_CKPTS=${SAVE_CKPTS:-3}
+export ROLLOUT_SEEDS=${ROLLOUT_SEEDS:-1}
+export ROLLOUT_TAGS=${ROLLOUT_TAGS:-"GP BOBYQA TURBO NM BEST"}
+_USER_ROLLOUT_BATCH=${ROLLOUT_BATCH:-}
 
 if [[ ${SMOKE:-0} == 1 ]]; then
   export WORK=${WORK_OVERRIDE:-/data/horse/ws/luth474h-fmbo/stage1_v1_smoke}
@@ -102,6 +105,13 @@ configure_variant() {
   export CKPT="$WORK/checkpoints/stage1_v1/$RUN"
   export ROLLOUTS="$WORK/rollouts_stage1"
   export REPORTS="$WORK/reports_stage1"
+  if [[ -n $_USER_ROLLOUT_BATCH ]]; then
+    export ROLLOUT_BATCH=$_USER_ROLLOUT_BATCH
+  elif [[ $MODEL == qwen3_80M ]]; then
+    export ROLLOUT_BATCH=64
+  else
+    export ROLLOUT_BATCH=128
+  fi
 }
 
 while read -r -a r; do
@@ -129,21 +139,28 @@ while read -r -a r; do
   # Capella timing calibrated from Dec 2026 Stage-1 logs (30M: 1.10 h/B @ seq=1536, 1.30 h/B @ seq=2048),
   # with 1.5x margin + 3h fixed buffer (52 full val passes + startup), capped at 48h walltime.
   case "$MODEL:$MAX_SEQ_LENGTH" in
-    qwen3_80M:2048) rate=1.75; def_rtime=18:00:00 ;;
-    qwen3_80M:*)    rate=1.45; def_rtime=18:00:00 ;;
-    qwen3_30M:2048) rate=1.30; def_rtime=12:00:00 ;;
-    qwen3_30M:*)    rate=1.10; def_rtime=12:00:00 ;;
-    *:2048)         rate=0.75; def_rtime=08:00:00 ;;
-    *)              rate=0.60; def_rtime=08:00:00 ;;
+    qwen3_80M:2048) rate=1.75; def_rtime=10:00:00 ;;
+    qwen3_80M:*)    rate=1.45; def_rtime=10:00:00 ;;
+    qwen3_30M:2048) rate=1.30; def_rtime=06:00:00 ;;
+    qwen3_30M:*)    rate=1.10; def_rtime=06:00:00 ;;
+    *:2048)         rate=0.75; def_rtime=04:00:00 ;;
+    *)              rate=0.60; def_rtime=04:00:00 ;;
   esac
+  if (( ROLLOUT_SEEDS > 1 )); then
+    case "$MODEL" in
+      qwen3_80M) def_rtime=18:00:00 ;;
+      qwen3_30M) def_rtime=12:00:00 ;;
+      *)         def_rtime=08:00:00 ;;
+    esac
+  fi
   limit=${TRAIN_TIME_OVERRIDE:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); h = int(t * u * r * 1.5 + 3.999); if (h > 48) h = 48; printf "%02d:00:00", h }')}
   rtime=${ROLLOUT_TIME_OVERRIDE:-$def_rtime}
 
   if [[ ${DRY:-0} == 1 ]]; then
     if [[ ${ROLLOUTS_ONLY:-0} == 1 ]]; then
-      echo "[DRY] $RUN (rollouts only) | mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | rollouts=$rtime"
+      echo "[DRY] $RUN (rollouts only) | mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | rollouts=$rtime (seeds=$ROLLOUT_SEEDS batch=$ROLLOUT_BATCH)"
     else
-      echo "[DRY] $RUN | seq=$MAX_SEQ_LENGTH bsz=$BSZ mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | train=$limit rollouts=$rtime"
+      echo "[DRY] $RUN | seq=$MAX_SEQ_LENGTH bsz=$BSZ mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | train=$limit rollouts=$rtime (seeds=$ROLLOUT_SEEDS batch=$ROLLOUT_BATCH)"
     fi
     continue
   fi
