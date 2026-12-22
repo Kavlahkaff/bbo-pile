@@ -6,6 +6,7 @@
 # Examples:
 #   DRY=1 TIER=1 bash slurm/submit_stage1_gpu.sh
 #   SMOKE=1 bash slurm/submit_stage1_gpu.sh            # 50M smoke train + smoke rollout on all 6 variants
+#   ROLLOUTS_ONLY=1 SMOKE=1 bash slurm/submit_stage1_gpu.sh  # submit rollouts only for already-trained checkpoints
 #   TIER=1 bash slurm/submit_stage1_gpu.sh             # Core 30M 5-arm factorial (2 seeds each = 10 runs)
 #   TIER=1B bash slurm/submit_stage1_gpu.sh            # 80M scaling on 4 core arms (2 seeds = 8 runs)
 #   TIER=2 bash slurm/submit_stage1_gpu.sh             # s1_noprefix + 5M scaling + seed 2 (10 runs)
@@ -107,35 +108,55 @@ while read -r -a r; do
   [[ ${#r[@]} == 5 ]] || continue
   configure_variant "${r[@]}"
 
-  found=
-  for p in "$CKPT" "$REPORTS/$RUN.txt" "$WORK/submitted_stage1/$RUN"; do
-    if [[ -e $p ]]; then found=$p; break; fi
-  done
-  if [[ -n $found ]]; then echo "skipped $RUN: exists $found"; continue; fi
-
-  for s in train valid; do
-    if [[ ${DRY:-0} != 1 && ! -f $DATA/$s/index.json ]]; then
-      echo "missing $DATA/$s/index.json — run Barnard stage1 prepare first" >&2; exit 1
+  if [[ ${ROLLOUTS_ONLY:-0} == 1 ]]; then
+    if [[ ${DRY:-0} != 1 && ! -f $CKPT/final/lit_model.pth ]]; then
+      echo "skipped $RUN: no $CKPT/final/lit_model.pth"; continue
     fi
-  done
+  else
+    found=
+    for p in "$CKPT" "$REPORTS/$RUN.txt" "$WORK/submitted_stage1/$RUN"; do
+      if [[ -e $p ]]; then found=$p; break; fi
+    done
+    if [[ -n $found ]]; then echo "skipped $RUN: exists $found"; continue; fi
 
-  # Capella timing with generous 1.8x margin, capped at 48h walltime
-  case "$MODEL" in
-    qwen3_80M) rate=0.95; def_rtime=16:00:00 ;;
-    qwen3_30M) rate=0.75; def_rtime=10:00:00 ;;
-    *)         rate=0.40; def_rtime=06:00:00 ;;
+    for s in train valid; do
+      if [[ ${DRY:-0} != 1 && ! -f $DATA/$s/index.json ]]; then
+        echo "missing $DATA/$s/index.json — run Barnard stage1 prepare first" >&2; exit 1
+      fi
+    done
+  fi
+
+  # Capella timing calibrated from Dec 2026 Stage-1 logs (30M: 1.10 h/B @ seq=1536, 1.30 h/B @ seq=2048),
+  # with 1.5x margin + 3h fixed buffer (52 full val passes + startup), capped at 48h walltime.
+  case "$MODEL:$MAX_SEQ_LENGTH" in
+    qwen3_80M:2048) rate=1.75; def_rtime=16:00:00 ;;
+    qwen3_80M:*)    rate=1.45; def_rtime=16:00:00 ;;
+    qwen3_30M:2048) rate=1.30; def_rtime=10:00:00 ;;
+    qwen3_30M:*)    rate=1.10; def_rtime=10:00:00 ;;
+    *:2048)         rate=0.75; def_rtime=06:00:00 ;;
+    *)              rate=0.60; def_rtime=06:00:00 ;;
   esac
-  limit=${TRAIN_TIME_OVERRIDE:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); h = int(t * u * r * 1.8 + 2.999); if (h > 48) h = 48; printf "%02d:00:00", h }')}
+  limit=${TRAIN_TIME_OVERRIDE:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); h = int(t * u * r * 1.5 + 3.999); if (h > 48) h = 48; printf "%02d:00:00", h }')}
   rtime=${ROLLOUT_TIME_OVERRIDE:-$def_rtime}
 
   if [[ ${DRY:-0} == 1 ]]; then
-    echo "[DRY] $RUN | seq=$MAX_SEQ_LENGTH bsz=$BSZ mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | train=$limit rollouts=$rtime"
+    if [[ ${ROLLOUTS_ONLY:-0} == 1 ]]; then
+      echo "[DRY] $RUN (rollouts only) | mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | rollouts=$rtime"
+    else
+      echo "[DRY] $RUN | seq=$MAX_SEQ_LENGTH bsz=$BSZ mode=$MODE_TOKENS(stride=$MODE_STRIDE) ls=$NATIVE_SCRATCH(stride=$SCRATCH_STRIDE) | train=$limit rollouts=$rtime"
+    fi
     continue
   fi
 
-  mkdir -p "$WORK/submitted_stage1" "$ROLLOUTS" "$REPORTS"
-  mkdir "$WORK/submitted_stage1/$RUN"
-  t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="s1-tr-$RUN" slurm/stage1_train.sbatch </dev/null); t=${t%%;*}
-  b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="s1-ro-$RUN" --dependency=afterany:"$t" slurm/stage1_rollouts.sbatch </dev/null); b=${b%%;*}
-  echo "$RUN: train=$t -> rollouts=$b"
+  mkdir -p "$ROLLOUTS" "$REPORTS"
+  if [[ ${ROLLOUTS_ONLY:-0} == 1 ]]; then
+    b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="s1-ro-$RUN" slurm/stage1_rollouts.sbatch </dev/null); b=${b%%;*}
+    echo "$RUN: rollouts=$b"
+  else
+    mkdir -p "$WORK/submitted_stage1"
+    mkdir "$WORK/submitted_stage1/$RUN"
+    t=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$limit" --job-name="s1-tr-$RUN" slurm/stage1_train.sbatch </dev/null); t=${t%%;*}
+    b=$(sbatch --parsable --export=ALL "${SBATCH_ARGS[@]}" --time="$rtime" --job-name="s1-ro-$RUN" --dependency=afterany:"$t" slurm/stage1_rollouts.sbatch </dev/null); b=${b%%;*}
+    echo "$RUN: train=$t -> rollouts=$b"
+  fi
 done < <(tr ';' '\n' <<< "${RUNS:-$DEFAULT_RUNS}" | sed '/^ *$/d')
