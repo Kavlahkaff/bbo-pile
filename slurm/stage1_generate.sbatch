@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=s1-generate
 #SBATCH --account=p_neurasearch
+#SBATCH --licenses=horse
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --array=0-63

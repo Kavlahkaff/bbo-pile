@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=sel-analyze
 #SBATCH --account=p_neurasearch
+#SBATCH --licenses=horse
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2

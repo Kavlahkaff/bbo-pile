@@ -1,6 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=sel-match-student
 #SBATCH --account=p_neurasearch
+#SBATCH --licenses=horse
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --array=0-3
