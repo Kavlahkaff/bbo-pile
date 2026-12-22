@@ -129,12 +129,12 @@ while read -r -a r; do
   # Capella timing calibrated from Dec 2026 Stage-1 logs (30M: 1.10 h/B @ seq=1536, 1.30 h/B @ seq=2048),
   # with 1.5x margin + 3h fixed buffer (52 full val passes + startup), capped at 48h walltime.
   case "$MODEL:$MAX_SEQ_LENGTH" in
-    qwen3_80M:2048) rate=1.75; def_rtime=16:00:00 ;;
-    qwen3_80M:*)    rate=1.45; def_rtime=16:00:00 ;;
-    qwen3_30M:2048) rate=1.30; def_rtime=10:00:00 ;;
-    qwen3_30M:*)    rate=1.10; def_rtime=10:00:00 ;;
-    *:2048)         rate=0.75; def_rtime=06:00:00 ;;
-    *)              rate=0.60; def_rtime=06:00:00 ;;
+    qwen3_80M:2048) rate=1.75; def_rtime=18:00:00 ;;
+    qwen3_80M:*)    rate=1.45; def_rtime=18:00:00 ;;
+    qwen3_30M:2048) rate=1.30; def_rtime=12:00:00 ;;
+    qwen3_30M:*)    rate=1.10; def_rtime=12:00:00 ;;
+    *:2048)         rate=0.75; def_rtime=08:00:00 ;;
+    *)              rate=0.60; def_rtime=08:00:00 ;;
   esac
   limit=${TRAIN_TIME_OVERRIDE:-$(awk -v t="$TOKENS" -v r="$rate" 'BEGIN { u = t ~ /M$/ ? 1e-3 : 1; sub(/[BM]$/, "", t); h = int(t * u * r * 1.5 + 3.999); if (h > 48) h = 48; printf "%02d:00:00", h }')}
   rtime=${ROLLOUT_TIME_OVERRIDE:-$def_rtime}

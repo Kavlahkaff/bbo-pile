@@ -12,6 +12,7 @@ Resumable per (fid, dim, budget, seed, tag). Same-(dim, budget) runs are batched
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import time
 from collections import defaultdict
@@ -95,7 +96,12 @@ class Stage1Student:
         x = torch.zeros((len(ids), max_n), dtype=torch.long)
         for j, s in enumerate(ids):
             x[j, : len(s)] = torch.tensor(s, dtype=torch.long)
-        logits = self.model(x.to(self.device))[torch.arange(len(ids), device=self.device), torch.tensor(n, device=self.device) - 1]
+        amp = torch.autocast("cuda", dtype=torch.bfloat16) if self.device == "cuda" else contextlib.nullcontext()
+        with amp:
+            logits = self.model(x.to(self.device))[
+                torch.arange(len(ids), device=self.device),
+                torch.tensor(n, device=self.device) - 1,
+            ]
         return logits[:, token_subset].float().cpu()
 
     def _sample_from(self, ids: list[list[int]], subset: torch.Tensor, gens: list[torch.Generator], temp: float) -> list[int]:
