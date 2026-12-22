@@ -21,6 +21,9 @@ export LITDATA_POSIX_FAST=0
 TOK=$WORK/tokenizer_stage1
 VOCAB_SIZE=$(cat generate_training_data/vocab_size_stage1.txt)
 SAVE_CKPTS=${SAVE_CKPTS:-3}
+if [[ -z ${EVAL_COUNT:-} ]]; then
+  if [[ ${SMOKE:-0} == 1 ]]; then EVAL_COUNT=4; else EVAL_COUNT=50; fi
+fi
 
 CFG_DIR=configs/generated/stage1_${RUN}
 rm -rf "$CFG_DIR"
@@ -40,6 +43,7 @@ python configs/generate_configs.py \
   --packed \
   --prefix_loss all \
   --save_checkpoints "$SAVE_CKPTS" \
+  --eval_count "$EVAL_COUNT" \
   --min_tokens_per_param 0 \
   --run_prefix "${VARIANT}_" \
   --out_dir "$CFG_DIR"
